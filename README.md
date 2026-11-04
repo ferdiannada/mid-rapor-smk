@@ -133,7 +133,9 @@ rapor-smk/
 
 ## Panduan Instalasi dan Menjalankan
 
-### Opsi 1: Menggunakan Docker Compose (Direkomendasikan untuk Server)
+> 💡 **Panduan Server Linux Mandiri (PM2 + Redis + Nginx)**: Untuk panduan instalasi lengkap mulai dari nol pada VPS / Server Linux Debian atau Ubuntu, silakan baca [DEPLOYMENT.md](file:///home/nutrisari/Project/web/rapor-smk/DEPLOYMENT.md).
+
+### Opsi 1: Menggunakan Docker Compose (Direkomendasikan untuk Server Berbasis Kontainer)
 
 1. **Salin berkas konfigurasi lingkungan**:
    ```bash

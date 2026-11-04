@@ -43,7 +43,6 @@ export const Reports: React.FC = () => {
   const [showProgressModal, setShowProgressModal] = useState<boolean>(false);
 
   // States
-  const [loading, setLoading] = useState<boolean>(false);
   const [loadingReport, setLoadingReport] = useState<boolean>(false);
   const [downloadingPdf, setDownloadingPdf] = useState<boolean>(false);
   const [downloadingZip, setDownloadingZip] = useState<boolean>(false);
@@ -55,7 +54,6 @@ export const Reports: React.FC = () => {
   useEffect(() => {
     const fetchRombels = async () => {
       try {
-        setLoading(true);
         const res = await masterService.getRombels();
         const list = (res.rombels || []).filter(
           (r: Rombel) => (r.student_count || 0) > 0
@@ -69,8 +67,6 @@ export const Reports: React.FC = () => {
         }
       } catch (err: any) {
         setError(err.message || 'Gagal memuat rombongan belajar');
-      } finally {
-        setLoading(false);
       }
     };
 
@@ -83,7 +79,6 @@ export const Reports: React.FC = () => {
 
     const fetchStudents = async () => {
       try {
-        setLoading(true);
         const res = await masterService.getRombelStudents(selectedRombelId);
         const stList = res.students || [];
         setStudents(stList);
@@ -96,8 +91,6 @@ export const Reports: React.FC = () => {
         }
       } catch (err: any) {
         setError(err.message || 'Gagal memuat siswa rombel');
-      } finally {
-        setLoading(false);
       }
     };
 

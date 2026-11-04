@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { Menu, Wifi, WifiOff, RefreshCw } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useOfflineSync } from '../hooks/useOfflineSync';
@@ -9,9 +9,23 @@ interface NavbarProps {
   onOpenMobileMenu?: () => void;
 }
 
+const getTodayFormattedDate = (): string => {
+  return new Date().toLocaleDateString('id-ID', {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
+};
+
 export const Navbar: React.FC<NavbarProps> = ({ isScrolled = false, onOpenMobileMenu }) => {
   const { user, logout } = useAuth();
   const { isOnline, unsyncedCount, isSyncing, triggerSync } = useOfflineSync();
+  const [formattedDate, setFormattedDate] = useState('');
+
+  useEffect(() => {
+    setFormattedDate(getTodayFormattedDate());
+  }, []);
 
   return (
     <header
@@ -39,12 +53,7 @@ export const Navbar: React.FC<NavbarProps> = ({ isScrolled = false, onOpenMobile
             Halo, <span className="text-m3-primary">{user?.name?.split(' ')[0] || 'Pengguna'}</span>
           </span>
           <span className="text-[10px] text-m3-on-surface-variant font-medium hidden sm:inline">
-            {new Date().toLocaleDateString('id-ID', {
-              weekday: 'long',
-              year: 'numeric',
-              month: 'long',
-              day: 'numeric',
-            })}
+            {formattedDate}
           </span>
         </div>
       </div>
@@ -56,16 +65,25 @@ export const Navbar: React.FC<NavbarProps> = ({ isScrolled = false, onOpenMobile
           <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30">
             <WifiOff className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Offline</span>
+            {unsyncedCount > 0 && (
+              <span className="px-1.5 py-0.2 text-[10px] bg-amber-600/20 rounded-full font-bold">
+                {unsyncedCount}
+              </span>
+            )}
+          </div>
+        ) : isSyncing ? (
+          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-500/15 text-blue-800 dark:text-blue-300 border border-blue-500/30">
+            <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400" />
+            <span className="hidden sm:inline">Menyinkronkan...</span>
           </div>
         ) : unsyncedCount > 0 ? (
           <button
             type="button"
             onClick={() => triggerSync()}
-            disabled={isSyncing}
             title="Klik untuk menyinkronkan data offline ke server"
             className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-500/15 text-blue-800 dark:text-blue-300 border border-blue-500/30 hover:bg-blue-500/25 transition cursor-pointer"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+            <RefreshCw className="w-3.5 h-3.5" />
             <span>{unsyncedCount} Antrean</span>
           </button>
         ) : (

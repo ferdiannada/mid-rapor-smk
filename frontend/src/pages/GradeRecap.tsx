@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   FileSpreadsheet,
   Award,
@@ -9,6 +9,7 @@ import {
   RefreshCw,
   BookOpen,
   Info,
+  AlertCircle,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
@@ -66,7 +67,7 @@ export const GradeRecap: React.FC = () => {
   }, [isAdmin, isWaliKelas, user]);
 
   // Load recap matrix when rombel changes
-  const fetchRecap = async () => {
+  const fetchRecap = useCallback(async () => {
     if (!selectedRombelId) return;
 
     try {
@@ -81,11 +82,11 @@ export const GradeRecap: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [selectedRombelId]);
 
   useEffect(() => {
     fetchRecap();
-  }, [selectedRombelId]);
+  }, [fetchRecap]);
 
   // Overall class statistics
   const classStats = useMemo(() => {
@@ -150,6 +151,13 @@ export const GradeRecap: React.FC = () => {
           </Link>
         </div>
       </div>
+
+      {error && (
+        <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-xs sm:text-sm font-semibold flex items-center gap-2">
+          <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
 
       {/* Control Filter Bar */}
       <M3Card variant="filled" className="p-5">

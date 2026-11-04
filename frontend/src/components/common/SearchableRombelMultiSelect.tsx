@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Search, X, CheckSquare, Square, Layers, Users } from 'lucide-react';
+import { Search, X, CheckSquare, Square, Layers } from 'lucide-react';
 import { Rombel } from '../../types';
 
 export interface SearchableRombelMultiSelectProps {

@@ -207,15 +207,9 @@ func GroupGradesByKelompok(grades []ReportSubjectGrade, cachedGroups ...[]models
 // GetStudentReportData gathers all components of a student report
 func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, semesterID string) (*StudentReportData, error) {
 	// 1. Get Semester
-	var sem models.Semester
-	if semesterID != "" {
-		if err := db.Where("id = ?", semesterID).First(&sem).Error; err != nil {
-			return nil, fmt.Errorf("semester tidak ditemukan: %w", err)
-		}
-	} else {
-		if err := db.Where("is_active = true").First(&sem).Error; err != nil {
-			return nil, fmt.Errorf("semester aktif tidak ditemukan: %w", err)
-		}
+	sem, err := ResolveSemester(db, semesterID)
+	if err != nil {
+		return nil, fmt.Errorf("semester tidak ditemukan: %w", err)
 	}
 
 	// 2. Get Student with Rombel
@@ -816,17 +810,49 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
 	return buf.String(), nil
 }
 
-// Global system-wide Chrome semaphore to protect server RAM and CPU from thrashing/OOM
-// Limits total concurrent OS Chrome processes across all users (both single PDF and batch ZIP)
-var globalChromeSemaphore = make(chan struct{}, 4)
+// Global system-wide Chrome semaphore to protect server RAM and CPU from thrashing/OOM.
+// Limits total concurrent OS Chrome processes to 3 across all users (both single PDF and batch ZIP).
+var (
+	globalChromeSemaphore = make(chan struct{}, 3)
+	chromeBinPath         string
+	chromeBinOnce         sync.Once
+)
+
+func getChromeBinary() string {
+	chromeBinOnce.Do(func() {
+		chromeBinPath = "google-chrome"
+		for _, candidate := range []string{"google-chrome", "chromium-browser", "chromium"} {
+			if path, err := exec.LookPath(candidate); err == nil {
+				chromeBinPath = path
+				break
+			}
+		}
+	})
+	return chromeBinPath
+}
 
 // GeneratePDF renders HTML to PDF using headless Chrome with timeout context
 func (s *ReportService) GeneratePDF(htmlContent string) ([]byte, error) {
-	// Acquire from global semaphore
-	globalChromeSemaphore <- struct{}{}
-	defer func() { <-globalChromeSemaphore }()
+	return s.GeneratePDFWithContext(context.Background(), htmlContent)
+}
 
-	tempDir, err := os.MkdirTemp("", "rapor-pdf-*")
+// GeneratePDFWithContext renders HTML to PDF respecting request cancellation, global semaphore, and RAM disk tmpfs
+func (s *ReportService) GeneratePDFWithContext(ctx context.Context, htmlContent string) ([]byte, error) {
+	// Acquire from global semaphore with context cancellation support
+	select {
+	case globalChromeSemaphore <- struct{}{}:
+		defer func() { <-globalChromeSemaphore }()
+	case <-ctx.Done():
+		return nil, fmt.Errorf("permintaan render PDF dibatalkan: %w", ctx.Err())
+	}
+
+	// Prefer /dev/shm (RAM disk tmpfs) on Linux to eliminate physical disk I/O and reduce render latency
+	tempBaseDir := ""
+	if info, err := os.Stat("/dev/shm"); err == nil && info.IsDir() {
+		tempBaseDir = "/dev/shm"
+	}
+
+	tempDir, err := os.MkdirTemp(tempBaseDir, "rapor-pdf-*")
 	if err != nil {
 		return nil, fmt.Errorf("gagal membuat direktori temporer: %w", err)
 	}
@@ -839,20 +865,13 @@ func (s *ReportService) GeneratePDF(htmlContent string) ([]byte, error) {
 		return nil, fmt.Errorf("gagal menulis file HTML temporer: %w", err)
 	}
 
-	// Find Chrome / Chromium binary
-	chromeBin := "google-chrome"
-	for _, candidate := range []string{"google-chrome", "chromium-browser", "chromium"} {
-		if path, err := exec.LookPath(candidate); err == nil {
-			chromeBin = path
-			break
-		}
-	}
+	chromeBin := getChromeBinary()
 
-	// 20-second timeout context to prevent zombie Chrome processes
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	// 20-second timeout context (or derived from parent ctx) to prevent zombie Chrome processes
+	execCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, chromeBin,
+	cmd := exec.CommandContext(execCtx, chromeBin,
 		"--headless",
 		"--disable-gpu",
 		"--no-sandbox",
@@ -880,16 +899,19 @@ func (s *ReportService) GeneratePDF(htmlContent string) ([]byte, error) {
 // StreamRombelZip streams a ZIP file containing PDFs of all students directly to an io.Writer (e.g. gin ResponseWriter)
 // Minimizes RAM usage from tens of megabytes to a few megabytes and eliminates N+1 database queries.
 func (s *ReportService) StreamRombelZip(db *gorm.DB, rombelID string, semesterID string, out io.Writer) (string, error) {
+	return s.StreamRombelZipWithContext(context.Background(), db, rombelID, semesterID, out)
+}
+
+// StreamRombelZipWithContext streams a ZIP file with context cancellation to abort early if client disconnects
+func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm.DB, rombelID string, semesterID string, out io.Writer) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("proses pembuatan zip dibatalkan sebelum dimulai: %w", err)
+	}
+
 	// 1. Get Semester once
-	var sem models.Semester
-	if semesterID != "" {
-		if err := db.Where("id = ?", semesterID).First(&sem).Error; err != nil {
-			return "", fmt.Errorf("semester tidak ditemukan: %w", err)
-		}
-	} else {
-		if err := db.Where("is_active = true").First(&sem).Error; err != nil {
-			return "", fmt.Errorf("semester aktif tidak ditemukan: %w", err)
-		}
+	sem, err := ResolveSemester(db, semesterID)
+	if err != nil {
+		return "", fmt.Errorf("semester tidak ditemukan: %w", err)
 	}
 
 	// 2. Get Rombel with WaliKelas once
@@ -1073,7 +1095,7 @@ func (s *ReportService) StreamRombelZip(db *gorm.DB, rombelID string, semesterID
 		}
 	}
 
-	// 11. Concurrency Semaphore: Max 3 parallel Chrome workers (protects RAM & speeds up 3.5x)
+	// 11. Concurrency Semaphore: Max 3 parallel Chrome workers (coordinated with globalChromeSemaphore)
 	type studentPDFResult struct {
 		idx      int
 		fileName string
@@ -1086,11 +1108,26 @@ func (s *ReportService) StreamRombelZip(db *gorm.DB, rombelID string, semesterID
 	var wg sync.WaitGroup
 
 	for idx, student := range students {
+		if ctx.Err() != nil {
+			break
+		}
+
 		wg.Add(1)
 		go func(i int, st models.Student) {
 			defer wg.Done()
-			semPool <- struct{}{}
-			defer func() { <-semPool }()
+
+			select {
+			case semPool <- struct{}{}:
+				defer func() { <-semPool }()
+			case <-ctx.Done():
+				resultsChan <- studentPDFResult{idx: i, err: ctx.Err()}
+				return
+			}
+
+			if ctx.Err() != nil {
+				resultsChan <- studentPDFResult{idx: i, err: ctx.Err()}
+				return
+			}
 
 			gradeMap := studentGradesMap[st.ID]
 			reportGrades := make([]ReportSubjectGrade, 0)
@@ -1166,13 +1203,23 @@ func (s *ReportService) StreamRombelZip(db *gorm.DB, rombelID string, semesterID
 				WaliNote:         &waliNote,
 			}
 
+			if ctx.Err() != nil {
+				resultsChan <- studentPDFResult{idx: i, err: ctx.Err()}
+				return
+			}
+
 			htmlContent, err := s.GenerateReportHTML(data)
 			if err != nil {
 				resultsChan <- studentPDFResult{idx: i, err: err}
 				return
 			}
 
-			pdfBytes, err := s.GeneratePDF(htmlContent)
+			if ctx.Err() != nil {
+				resultsChan <- studentPDFResult{idx: i, err: ctx.Err()}
+				return
+			}
+
+			pdfBytes, err := s.GeneratePDFWithContext(ctx, htmlContent)
 			if err != nil {
 				resultsChan <- studentPDFResult{idx: i, err: err}
 				return
@@ -1207,6 +1254,10 @@ func (s *ReportService) StreamRombelZip(db *gorm.DB, rombelID string, semesterID
 	close(resultsChan)
 	<-doneConsumer
 
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("proses pembuatan zip dibatalkan: %w", err)
+	}
+
 	if err := zipWriter.Close(); err != nil {
 		return "", fmt.Errorf("gagal menyelesaikan file ZIP: %w", err)
 	}
@@ -1218,7 +1269,7 @@ func (s *ReportService) StreamRombelZip(db *gorm.DB, rombelID string, semesterID
 // GenerateRombelZip generates a ZIP file containing PDFs of all students in a rombel
 func (s *ReportService) GenerateRombelZip(db *gorm.DB, rombelID string, semesterID string) ([]byte, string, error) {
 	buf := new(bytes.Buffer)
-	zipFilename, err := s.StreamRombelZip(db, rombelID, semesterID, buf)
+	zipFilename, err := s.StreamRombelZipWithContext(context.Background(), db, rombelID, semesterID, buf)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1227,15 +1278,9 @@ func (s *ReportService) GenerateRombelZip(db *gorm.DB, rombelID string, semester
 
 // GetGradeProgress calculates completion percentage of grade inputs per subject & rombel
 func (s *ReportService) GetGradeProgress(db *gorm.DB, semesterID string) ([]GradeProgressItem, error) {
-	var sem models.Semester
-	if semesterID != "" {
-		if err := db.Where("id = ?", semesterID).First(&sem).Error; err != nil {
-			return nil, err
-		}
-	} else {
-		if err := db.Where("is_active = true").First(&sem).Error; err != nil {
-			return nil, err
-		}
+	sem, err := ResolveSemester(db, semesterID)
+	if err != nil {
+		return nil, err
 	}
 
 	var assignments []models.TeachingAssignment

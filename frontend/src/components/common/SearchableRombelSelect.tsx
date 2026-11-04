@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { Layers, ChevronDown, Search, Users, Check, X } from 'lucide-react';
+import { Layers, ChevronDown, Search, Check, X } from 'lucide-react';
 import { Rombel } from '../../types';
 import { useClickOutside } from '../../hooks/useClickOutside';
 import { useDropdownPosition } from '../../hooks/useDropdownPosition';

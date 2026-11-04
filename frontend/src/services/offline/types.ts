@@ -26,8 +26,16 @@ export interface OutboxItem<T = unknown> {
   updatedAt: number;
 }
 
+export interface SyncProgressDetail {
+  current: number;
+  total: number;
+  percentage: number;
+  currentItemTitle?: string;
+}
+
 export interface OfflineSyncEvent {
-  type: 'QUEUE_UPDATED' | 'SYNC_STARTED' | 'SYNC_COMPLETED' | 'SYNC_FAILED';
+  type: 'QUEUE_UPDATED' | 'SYNC_STARTED' | 'SYNC_PROGRESS' | 'SYNC_COMPLETED' | 'SYNC_FAILED';
   unsyncedCount: number;
+  progress?: SyncProgressDetail;
   lastError?: string;
 }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Layers,
   Search,
@@ -92,11 +92,14 @@ export const SubjectGroups: React.FC = () => {
   const [deleteTargetKelompok, setDeleteTargetKelompok] = useState('B');
   const [isSubmittingDelete, setIsSubmittingDelete] = useState(false);
 
-  useEffect(() => {
-    loadData();
+  const showBanner = useCallback((type: 'success' | 'error', message: string) => {
+    setStatusBanner({ type, message });
+    setTimeout(() => {
+      setStatusBanner(null);
+    }, 5000);
   }, []);
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     setIsLoading(true);
     try {
       const [summaryRes, subjectsRes] = await Promise.all([
@@ -130,14 +133,11 @@ export const SubjectGroups: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [bulkTargetKelompok, showBanner]);
 
-  const showBanner = (type: 'success' | 'error', message: string) => {
-    setStatusBanner({ type, message });
-    setTimeout(() => {
-      setStatusBanner(null);
-    }, 5000);
-  };
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
 
   const filteredSubjects = useMemo(() => {
     return allSubjects.filter((s) => {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useId, useRef } from 'react';
+import React, { useState, useEffect, useId, useRef, useCallback } from 'react';
 import {
   Building2,
   Save,
@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   AlertCircle,
   Eye,
-  FileText,
   HelpCircle,
   ImageIcon,
   MapPin,
@@ -15,7 +14,6 @@ import {
   Mail,
   Globe,
   UserCheck,
-  Calendar,
   Layers,
   RefreshCw,
 } from 'lucide-react';
@@ -25,7 +23,6 @@ import { M3Card, M3Button, M3TextField, M3Chip } from '../components/m3';
 import { Skeleton } from '../components/common/Skeleton';
 
 export const SchoolSettings: React.FC = () => {
-  const [profile, setProfile] = useState<SchoolProfile | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [isUploadingLogoKiri, setIsUploadingLogoKiri] = useState(false);
@@ -66,17 +63,12 @@ export const SchoolSettings: React.FC = () => {
   const bentukPendidikanId = useId();
   const statusSekolahId = useId();
 
-  useEffect(() => {
-    fetchProfile();
-  }, []);
-
-  const fetchProfile = async () => {
+  const fetchProfile = useCallback(async () => {
     setIsLoading(true);
     setErrorMsg(null);
     try {
       const res = await schoolService.getProfile();
       const p = res.profile;
-      setProfile(p);
 
       setNamaSekolah(p.nama_sekolah || '');
       setNpsn(p.npsn || '');
@@ -108,7 +100,11 @@ export const SchoolSettings: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    fetchProfile();
+  }, [fetchProfile]);
 
   const handleFieldChange = (setter: React.Dispatch<React.SetStateAction<string>>, val: string) => {
     setter(val);
@@ -208,8 +204,7 @@ export const SchoolSettings: React.FC = () => {
         tanggal_rapor_pas: tanggalRaporPAS.trim(),
       };
 
-      const res = await schoolService.updateProfile(payload);
-      setProfile(res.profile);
+      await schoolService.updateProfile(payload);
       setHasUnsavedChanges(false);
       setSuccessMsg('Identitas sekolah berhasil disimpan dan akan langsung digunakan pada cetak rapor.');
     } catch (err: any) {

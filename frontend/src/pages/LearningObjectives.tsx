@@ -15,7 +15,6 @@ import {
   Loader2,
   RefreshCw,
   X,
-  Layers,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
@@ -61,6 +60,16 @@ export const LearningObjectives: React.FC = () => {
     }, 5000);
   };
 
+  const initSelectedSubject = useCallback((list: Subject[]) => {
+    const querySubId = searchParams.get('subjectId');
+    if (querySubId && list.some((s) => s.id === querySubId)) {
+      setSelectedSubjectId(querySubId);
+    } else if (list.length > 0) {
+      setSelectedSubjectId(list[0].id);
+      setSearchParams({ subjectId: list[0].id }, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
   // 1. Fetch available subjects for the current user
   useEffect(() => {
     const fetchSubjects = async () => {
@@ -94,17 +103,7 @@ export const LearningObjectives: React.FC = () => {
     };
 
     fetchSubjects();
-  }, [isAdmin]);
-
-  const initSelectedSubject = (list: Subject[]) => {
-    const querySubId = searchParams.get('subjectId');
-    if (querySubId && list.some((s) => s.id === querySubId)) {
-      setSelectedSubjectId(querySubId);
-    } else if (list.length > 0) {
-      setSelectedSubjectId(list[0].id);
-      setSearchParams({ subjectId: list[0].id }, { replace: true });
-    }
-  };
+  }, [isAdmin, initSelectedSubject]);
 
   // 2. Load TPs when selected subject changes
   const loadTps = useCallback(async (subjectId: string) => {

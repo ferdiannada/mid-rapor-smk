@@ -72,13 +72,10 @@ export const useDropdownPosition = (
     };
   }, [triggerRef, minWidth, offset]);
 
-  const [dropdownStyle, setDropdownStyle] = useState<DropdownPositionStyle | null>(() => {
-    return isOpen ? calculatePosition() : null;
-  });
+  const [dropdownStyle, setDropdownStyle] = useState<DropdownPositionStyle | null>(null);
 
   useLayoutEffect(() => {
     if (!isOpen) {
-      setDropdownStyle(null);
       return;
     }
 
@@ -104,5 +101,5 @@ export const useDropdownPosition = (
     };
   }, [isOpen, calculatePosition]);
 
-  return dropdownStyle;
+  return isOpen ? dropdownStyle : null;
 };

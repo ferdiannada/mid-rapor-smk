@@ -154,7 +154,7 @@ export const masterService = {
     phone?: string;
     role?: string;
     password?: string;
-  }): Promise<{ message: string; teacher: any }> {
+  }): Promise<{ message: string; teacher: TeacherItem }> {
     return api.post('/admin/teachers', input);
   },
 
@@ -168,7 +168,7 @@ export const masterService = {
       role?: string;
       is_active?: boolean;
     }
-  ): Promise<{ message: string; teacher: any }> {
+  ): Promise<{ message: string; teacher: TeacherItem }> {
     return api.put(`/admin/teachers/${id}`, input);
   },
 
@@ -194,9 +194,9 @@ export const masterService = {
 
   async setWaliKelas(
     rombelId: string,
-    waliKelasId: string
+    waliKelasId: string | null
   ): Promise<{ message: string; rombel: Rombel }> {
-    return api.put(`/admin/rombels/${rombelId}/wali-kelas`, { wali_kelas_id: waliKelasId });
+    return api.put(`/admin/rombels/${rombelId}/wali-kelas`, { wali_kelas_id: waliKelasId ?? '' });
   },
 
   // Penugasan Mengajar

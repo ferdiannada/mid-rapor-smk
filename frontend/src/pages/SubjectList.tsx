@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   BookOpen,
   Plus,
@@ -62,11 +62,7 @@ export const SubjectList: React.FC = () => {
   const [tpToDelete, setTpToDelete] = useState<LearningObjective | null>(null);
   const [isDeletingTp, setIsDeletingTp] = useState(false);
 
-  useEffect(() => {
-    loadSubjects();
-  }, []);
-
-  const loadSubjects = async () => {
+  const loadSubjects = useCallback(async () => {
     setIsLoading(true);
     try {
       const res = await masterService.getSubjects();
@@ -80,7 +76,11 @@ export const SubjectList: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    loadSubjects();
+  }, [loadSubjects]);
 
   const showBanner = (type: 'success' | 'error', message: string) => {
     setStatusBanner({ type, message });

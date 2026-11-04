@@ -1,6 +1,12 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { DraftRecord, OutboxItem, OutboxStatus, OfflineModule } from './types';
 
+export interface MasterCacheRecord<T = unknown> {
+  key: string;
+  data: T;
+  updatedAt: number;
+}
+
 export interface RaporOfflineDBSchema extends DBSchema {
   drafts: {
     key: string;
@@ -18,10 +24,14 @@ export interface RaporOfflineDBSchema extends DBSchema {
       'by_created': number;
     };
   };
+  master_cache: {
+    key: string;
+    value: MasterCacheRecord;
+  };
 }
 
 const DB_NAME = 'rapor_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbPromise: Promise<IDBPDatabase<RaporOfflineDBSchema>> | null = null;
 
@@ -41,6 +51,11 @@ export function getOfflineDB(): Promise<IDBPDatabase<RaporOfflineDBSchema>> {
           const outboxStore = db.createObjectStore('outbox', { keyPath: 'id' });
           outboxStore.createIndex('by_status', 'status');
           outboxStore.createIndex('by_created', 'createdAt');
+        }
+
+        // Store 3: Cache Master Data (rombel, siswa, mapel, TP) untuk akses offline instan
+        if (!db.objectStoreNames.contains('master_cache')) {
+          db.createObjectStore('master_cache', { keyPath: 'key' });
         }
       },
     });
@@ -200,5 +215,43 @@ export async function getUnsyncedCount(): Promise<number> {
     return pendingCount + syncingCount + failedCount;
   } catch {
     return 0;
+  }
+}
+
+// ----------------------------------------------------
+// MASTER CACHE STORE HELPERS (Offline-Ready Data Store)
+// ----------------------------------------------------
+
+export async function saveMasterCache<T = unknown>(key: string, data: T): Promise<void> {
+  try {
+    const db = await getOfflineDB();
+    const record: MasterCacheRecord<T> = {
+      key,
+      data,
+      updatedAt: Date.now(),
+    };
+    await db.put('master_cache', record as unknown as MasterCacheRecord);
+  } catch (err) {
+    console.error(`[OfflineDB] Gagal menyimpan master cache ${key}:`, err);
+  }
+}
+
+export async function getMasterCache<T = unknown>(key: string): Promise<T | null> {
+  try {
+    const db = await getOfflineDB();
+    const record = await db.get('master_cache', key);
+    return record ? (record.data as T) : null;
+  } catch (err) {
+    console.error(`[OfflineDB] Gagal membaca master cache ${key}:`, err);
+    return null;
+  }
+}
+
+export async function getAllMasterCacheKeys(): Promise<string[]> {
+  try {
+    const db = await getOfflineDB();
+    return await db.getAllKeys('master_cache');
+  } catch {
+    return [];
   }
 }

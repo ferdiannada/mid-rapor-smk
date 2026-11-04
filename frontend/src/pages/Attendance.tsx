@@ -25,9 +25,11 @@ import {
   deleteDraft,
   enqueueOutbox,
   outboxWorker,
+  getMasterCache,
 } from '../services/offline';
 import {
   Rombel,
+  Student,
   AttendanceItem,
   ExtracurricularItem,
   WaliNoteItem,
@@ -152,7 +154,7 @@ export const Attendance: React.FC = () => {
           list = (res.rombels || []).filter((r: Rombel) => (r.student_count || 0) > 0);
           saveDraft('cache:rombels', 'attendance', list);
         } catch (fetchErr) {
-          const cached = await getDraft<Rombel[]>('cache:rombels');
+          const cached = (await getMasterCache<Rombel[]>('rombels')) || (await getDraft<Rombel[]>('cache:rombels'));
           if (cached && cached.length > 0) {
             list = cached;
           } else {
@@ -214,6 +216,34 @@ export const Attendance: React.FC = () => {
             );
             return;
           }
+
+          // Coba pulihkan dari master_cache jika ada
+          const cachedAtt = await getMasterCache<AttendanceItem[]>(`attendance:${selectedRombelId}`);
+          if (cachedAtt && cachedAtt.length > 0) {
+            setAttendances(cachedAtt);
+            setSuccessMessage('Mode Offline: Memuat data presensi dari cache lokal komputer Anda.');
+            return;
+          }
+
+          // Fallback kedua: Menggunakan daftar siswa tersimpan di IndexedDB
+          const cachedStudents = await getMasterCache<Student[]>(`students:${selectedRombelId}`);
+          if (cachedStudents && cachedStudents.length > 0) {
+            setAttendances(
+              cachedStudents.map((st) => ({
+                student_id: st.id,
+                student_name: st.name,
+                nisn: st.nisn || '',
+                nis: st.nis || '',
+                sakit: 0,
+                izin: 0,
+                tanpa_keterangan: 0,
+                total: 0,
+              }))
+            );
+            setSuccessMessage('Mode Offline: Menggunakan daftar siswa tersimpan di perangkat.');
+            return;
+          }
+
           throw fetchErr;
         }
       } else if (activeTab === 'notes') {
@@ -245,6 +275,29 @@ export const Attendance: React.FC = () => {
             );
             return;
           }
+
+          const cachedNotes = await getMasterCache<WaliNoteItem[]>(`notes:${selectedRombelId}`);
+          if (cachedNotes && cachedNotes.length > 0) {
+            setNotes(cachedNotes);
+            setSuccessMessage('Mode Offline: Memuat catatan wali kelas dari cache lokal komputer Anda.');
+            return;
+          }
+
+          const cachedStudents = await getMasterCache<Student[]>(`students:${selectedRombelId}`);
+          if (cachedStudents && cachedStudents.length > 0) {
+            setNotes(
+              cachedStudents.map((st) => ({
+                student_id: st.id,
+                student_name: st.name,
+                nisn: st.nisn || '',
+                nis: st.nis || '',
+                catatan: '',
+              }))
+            );
+            setSuccessMessage('Mode Offline: Menggunakan daftar siswa tersimpan di perangkat.');
+            return;
+          }
+
           throw fetchErr;
         }
       } else if (activeTab === 'extracurricular') {

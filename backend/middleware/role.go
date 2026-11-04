@@ -1,21 +1,16 @@
 package middleware
 
 import (
-	"net/http"
-
 	"github.com/gin-gonic/gin"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/utils"
 )
 
 func RoleMiddleware(allowedRoles ...models.UserRole) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		roleVal, exists := c.Get("role")
 		if !exists {
-			c.JSON(http.StatusForbidden, gin.H{
-				"status":  "error",
-				"message": "Role pengguna tidak terdefinisi.",
-			})
-			c.Abort()
+			utils.Forbidden(c, "Role pengguna tidak terdefinisi.")
 			return
 		}
 
@@ -36,11 +31,7 @@ func RoleMiddleware(allowedRoles ...models.UserRole) gin.HandlerFunc {
 		}
 
 		if !allowed {
-			c.JSON(http.StatusForbidden, gin.H{
-				"status":  "error",
-				"message": "Akses ditolak. Anda tidak memiliki izin untuk mengakses resource ini.",
-			})
-			c.Abort()
+			utils.Forbidden(c, "Akses ditolak. Anda tidak memiliki izin untuk mengakses resource ini.")
 			return
 		}
 

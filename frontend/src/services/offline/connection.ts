@@ -37,12 +37,27 @@ class ConnectionManager {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 3500); // 3.5s timeout
 
-      const response = await fetch('/api/v1/ping', {
+      let response = await fetch('/api/v1/ping', {
         method: 'GET',
         signal: controller.signal,
         cache: 'no-store',
       });
       clearTimeout(timeoutId);
+
+      // Fallback ke /api/v1/health jika endpoint /api/v1/ping belum tersedia (404)
+      if (response.status === 404) {
+        const fallbackCtrl = new AbortController();
+        const fallbackTimeout = setTimeout(() => fallbackCtrl.abort(), 3500);
+        try {
+          response = await fetch('/api/v1/health', {
+            method: 'GET',
+            signal: fallbackCtrl.signal,
+            cache: 'no-store',
+          });
+        } finally {
+          clearTimeout(fallbackTimeout);
+        }
+      }
 
       // Respon 204 No Content atau 200 OK berarti server sehat
       const isHealthy = response.status === 204 || response.status === 200;

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Calendar,
   Plus,
@@ -30,11 +30,7 @@ export const SemesterManagement: React.FC = () => {
   const [isActive, setIsActive] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  useEffect(() => {
-    loadSemesters();
-  }, []);
-
-  const loadSemesters = async () => {
+  const loadSemesters = useCallback(async () => {
     setIsLoading(true);
     try {
       const res = await masterService.getSemesters();
@@ -45,7 +41,11 @@ export const SemesterManagement: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    loadSemesters();
+  }, [loadSemesters]);
 
   const handleActivate = async (id: string) => {
     setIsActivating(id);

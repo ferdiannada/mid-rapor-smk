@@ -1,294 +1,65 @@
 package controllers
 
 import (
-	"math"
 	"net/http"
-	"sort"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/services"
+	"rapor-smk-backend/utils"
 )
 
-type WaliKelasController struct{}
+type WaliKelasController struct {
+	recapService *services.RecapService
+}
 
 func NewWaliKelasController() *WaliKelasController {
-	return &WaliKelasController{}
-}
-
-// verifyWaliKelasOrAdmin checks that the current user is Admin OR the Wali Kelas of the target rombel
-func verifyWaliKelasOrAdmin(db *gorm.DB, c *gin.Context, rombelID string) bool {
-	userRole, _ := c.Get("user_role")
-	if userRole == string(models.RoleAdmin) {
-		return true
+	return &WaliKelasController{
+		recapService: services.NewRecapService(),
 	}
-	userID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Sesi tidak valid"})
-		return false
-	}
-	var count int64
-	db.Model(&models.Rombel{}).Where("id = ? AND wali_kelas_id = ?", rombelID, userID).Count(&count)
-	if count == 0 {
-		c.JSON(http.StatusForbidden, gin.H{
-			"status":  "error",
-			"message": "Akses ditolak: Anda bukan wali kelas dari rombongan belajar ini",
-		})
-		return false
-	}
-	return true
-}
-
-// verifyWaliKelasOnly checks that the current user is strictly the Wali Kelas of the target rombel (forbids admin)
-func verifyWaliKelasOnly(db *gorm.DB, c *gin.Context, rombelID string) bool {
-	userRole, _ := c.Get("user_role")
-	if userRole == string(models.RoleAdmin) {
-		c.JSON(http.StatusForbidden, gin.H{
-			"status":  "error",
-			"message": "Akses ditolak: Pengelolaan presensi dan catatan kelas hanya dapat dilakukan oleh Wali Kelas",
-		})
-		return false
-	}
-	userID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Sesi tidak valid"})
-		return false
-	}
-	var count int64
-	db.Model(&models.Rombel{}).Where("id = ? AND wali_kelas_id = ?", rombelID, userID).Count(&count)
-	if count == 0 {
-		c.JSON(http.StatusForbidden, gin.H{
-			"status":  "error",
-			"message": "Akses ditolak: Anda bukan wali kelas dari rombongan belajar ini",
-		})
-		return false
-	}
-	return true
 }
 
 // -------------------------------------------------------------
 // 1. REKAP NILAI SISWA (Matrix Siswa x Mapel)
 // -------------------------------------------------------------
 
-type SubjectRecapItem struct {
-	ID        string  `json:"id"`
-	Nama      string  `json:"nama"`
-	Kelompok  string  `json:"kelompok"`
-	Urutan    int     `json:"urutan"`
-	GuruName  string  `json:"guru_name"`
-	RataKelas float64 `json:"rata_kelas"`
-}
 
-type StudentSubjectGrade struct {
-	NilaiAkhir       float64 `json:"nilai_akhir"`
-	DeskripsiCapaian string  `json:"deskripsi_capaian"`
-}
-
-type StudentRecapRow struct {
-	StudentID   string                         `json:"student_id"`
-	StudentName string                         `json:"student_name"`
-	NISN        string                         `json:"nisn"`
-	NIS         string                         `json:"nis"`
-	Grades      map[string]StudentSubjectGrade `json:"grades"` // subject_id -> grade
-	RataRata    float64                        `json:"rata_rata"`
-	Peringkat   int                            `json:"peringkat"`
-}
 
 func (ctrl *WaliKelasController) GetRecap(c *gin.Context) {
 	rombelID := c.Param("rombel_id")
 	semesterID := c.Query("semester_id")
 	db := config.DB
 
-	if !verifyWaliKelasOrAdmin(db, c, rombelID) {
+	if !utils.VerifyWaliKelasOrAdmin(db, c, rombelID) {
 		return
 	}
 
-	sem, err := GetActiveSemesterHelper(db, semesterID)
+	sem, err := services.ResolveSemester(db, semesterID)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"status":  "error",
-			"message": "Semester aktif tidak ditemukan",
-		})
+		utils.BadRequest(c, "Semester aktif tidak ditemukan")
 		return
 	}
 
-	// 1. Get Rombel
-	var rombel models.Rombel
-	if err := db.Preload("WaliKelas").Where("id = ?", rombelID).First(&rombel).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"status":  "error",
-			"message": "Rombel tidak ditemukan",
-		})
+	recap, err := ctrl.recapService.CalculateRombelRecap(db, rombelID, sem)
+	if err != nil {
+		if err.Error() == "rombel tidak ditemukan" {
+			utils.NotFound(c, "Rombel tidak ditemukan")
+			return
+		}
+		utils.InternalError(c, "Gagal mengambil data rekap nilai")
 		return
-	}
-
-	// 2. Get Students
-	var students []models.Student
-	if err := db.Where("rombel_id = ?", rombelID).Order("name ASC").Find(&students).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"status":  "error",
-			"message": "Gagal mengambil data siswa",
-		})
-		return
-	}
-
-	// 3. Get Teaching Assignments for this rombel (to discover subjects taught)
-	var assignments []models.TeachingAssignment
-	db.Preload("Subject").Preload("Guru").
-		Where("rombel_id = ?", rombelID).
-		Find(&assignments)
-
-	subjectMap := make(map[string]SubjectRecapItem)
-	var subjectOrder []string
-	for _, a := range assignments {
-		if a.Subject != nil {
-			if _, exists := subjectMap[a.Subject.ID]; !exists {
-				guruName := ""
-				if a.Guru != nil {
-					guruName = a.Guru.Name
-				}
-				subjectMap[a.Subject.ID] = SubjectRecapItem{
-					ID:       a.Subject.ID,
-					Nama:     a.Subject.Nama,
-					Kelompok: a.Subject.Kelompok,
-					Urutan:   a.Subject.Urutan,
-					GuruName: guruName,
-				}
-				subjectOrder = append(subjectOrder, a.Subject.ID)
-			}
-		}
-	}
-
-	// 4. Get all Grades for this rombel and semester
-	var grades []models.Grade
-	db.Where("rombel_id = ? AND semester_id = ?", rombelID, sem.ID).Find(&grades)
-
-	studentGradeMap := make(map[string]map[string]StudentSubjectGrade)
-	subjectTotalScores := make(map[string]float64)
-	subjectScoreCounts := make(map[string]int)
-
-	for _, g := range grades {
-		if _, ok := studentGradeMap[g.StudentID]; !ok {
-			studentGradeMap[g.StudentID] = make(map[string]StudentSubjectGrade)
-		}
-		studentGradeMap[g.StudentID][g.SubjectID] = StudentSubjectGrade{
-			NilaiAkhir:       g.NilaiAkhir,
-			DeskripsiCapaian: g.DeskripsiCapaian,
-		}
-
-		if g.NilaiAkhir > 0 {
-			subjectTotalScores[g.SubjectID] += g.NilaiAkhir
-			subjectScoreCounts[g.SubjectID]++
-		}
-	}
-
-	// Calculate subject class averages
-	var subjects []SubjectRecapItem
-	for _, sid := range subjectOrder {
-		item := subjectMap[sid]
-		if count := subjectScoreCounts[sid]; count > 0 {
-			item.RataKelas = math.Round((subjectTotalScores[sid]/float64(count))*100) / 100
-		}
-		subjects = append(subjects, item)
-	}
-
-	// Urutkan kolom rekap sesuai urutan kelompok mapel, lalu urutan mapel di dalamnya
-	var sGroups []models.SubjectGroup
-	groupOrderMap := make(map[string]int)
-	if err := db.Order("urutan ASC, kode ASC").Find(&sGroups).Error; err == nil {
-		for i, sg := range sGroups {
-			orderVal := sg.Urutan
-			if orderVal <= 0 {
-				orderVal = i + 1
-			}
-			groupOrderMap[strings.ToUpper(strings.TrimSpace(sg.Kode))] = orderVal
-		}
-	}
-
-	sort.SliceStable(subjects, func(i, j int) bool {
-		gOrderI := groupOrderMap[strings.ToUpper(strings.TrimSpace(subjects[i].Kelompok))]
-		if gOrderI == 0 {
-			gOrderI = 999
-		}
-		gOrderJ := groupOrderMap[strings.ToUpper(strings.TrimSpace(subjects[j].Kelompok))]
-		if gOrderJ == 0 {
-			gOrderJ = 999
-		}
-		if gOrderI != gOrderJ {
-			return gOrderI < gOrderJ
-		}
-		if subjects[i].Urutan != subjects[j].Urutan {
-			return subjects[i].Urutan < subjects[j].Urutan
-		}
-		return subjects[i].Nama < subjects[j].Nama
-	})
-
-	// Build rows
-	var rows []StudentRecapRow
-	for _, st := range students {
-		row := StudentRecapRow{
-			StudentID:   st.ID,
-			StudentName: st.Name,
-			NISN:        st.Nisn,
-			NIS:         st.Nis,
-			Grades:      make(map[string]StudentSubjectGrade),
-		}
-
-		var total float64
-		var count int
-		if sgMap, exists := studentGradeMap[st.ID]; exists {
-			row.Grades = sgMap
-			for _, sid := range subjectOrder {
-				if g, ok := sgMap[sid]; ok && g.NilaiAkhir > 0 {
-					total += g.NilaiAkhir
-					count++
-				}
-			}
-		}
-
-		if count > 0 {
-			row.RataRata = math.Round((total/float64(count))*100) / 100
-		}
-
-		rows = append(rows, row)
-	}
-
-	// Sort by average descending to compute rank
-	type rankedIdx struct {
-		idx  int
-		avg  float64
-		name string
-	}
-	var rankingList []rankedIdx
-	for i, r := range rows {
-		rankingList = append(rankingList, rankedIdx{idx: i, avg: r.RataRata, name: r.StudentName})
-	}
-	sort.Slice(rankingList, func(i, j int) bool {
-		if rankingList[i].avg != rankingList[j].avg {
-			return rankingList[i].avg > rankingList[j].avg
-		}
-		return rankingList[i].name < rankingList[j].name
-	})
-
-	for rank, item := range rankingList {
-		if item.avg > 0 {
-			rows[item.idx].Peringkat = rank + 1
-		} else {
-			rows[item.idx].Peringkat = 0
-		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":   "success",
 		"semester": sem,
-		"rombel":   rombel,
-		"subjects": subjects,
-		"students": rows,
+		"rombel":   recap.Rombel,
+		"subjects": recap.Subjects,
+		"students": recap.Students,
 	})
 }
 
@@ -313,11 +84,11 @@ func (ctrl *WaliKelasController) GetAttendance(c *gin.Context) {
 	semesterID := c.Query("semester_id")
 	db := config.DB
 
-	if !verifyWaliKelasOnly(db, c, rombelID) {
+	if !utils.VerifyWaliKelasOnly(db, c, rombelID) {
 		return
 	}
 
-	sem, err := GetActiveSemesterHelper(db, semesterID)
+	sem, err := services.ResolveSemester(db, semesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester aktif tidak ditemukan"})
 		return
@@ -383,7 +154,7 @@ func (ctrl *WaliKelasController) BatchSaveAttendance(c *gin.Context) {
 	}
 
 	db := config.DB
-	sem, err := GetActiveSemesterHelper(db, input.SemesterID)
+	sem, err := services.ResolveSemester(db, input.SemesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester aktif tidak ditemukan"})
 		return
@@ -396,7 +167,7 @@ func (ctrl *WaliKelasController) BatchSaveAttendance(c *gin.Context) {
 	}
 
 	// Security: Verify user is strictly Wali Kelas of this rombel
-	if !verifyWaliKelasOnly(db, c, input.RombelID) {
+	if !utils.VerifyWaliKelasOnly(db, c, input.RombelID) {
 		return
 	}
 
@@ -459,11 +230,11 @@ func (ctrl *WaliKelasController) GetExtracurriculars(c *gin.Context) {
 	semesterID := c.Query("semester_id")
 	db := config.DB
 
-	if !verifyWaliKelasOnly(db, c, rombelID) {
+	if !utils.VerifyWaliKelasOnly(db, c, rombelID) {
 		return
 	}
 
-	sem, err := GetActiveSemesterHelper(db, semesterID)
+	sem, err := services.ResolveSemester(db, semesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester aktif tidak ditemukan"})
 		return
@@ -500,7 +271,7 @@ func (ctrl *WaliKelasController) SaveExtracurricular(c *gin.Context) {
 	}
 
 	db := config.DB
-	sem, err := GetActiveSemesterHelper(db, input.SemesterID)
+	sem, err := services.ResolveSemester(db, input.SemesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester aktif tidak ditemukan"})
 		return
@@ -513,7 +284,7 @@ func (ctrl *WaliKelasController) SaveExtracurricular(c *gin.Context) {
 	}
 
 	// Security: Verify user is strictly Wali Kelas of this rombel
-	if !verifyWaliKelasOnly(db, c, input.RombelID) {
+	if !utils.VerifyWaliKelasOnly(db, c, input.RombelID) {
 		return
 	}
 
@@ -568,7 +339,7 @@ func (ctrl *WaliKelasController) DeleteExtracurricular(c *gin.Context) {
 	}
 
 	// Security: Verify user is strictly Wali Kelas of this rombel
-	if !verifyWaliKelasOnly(db, c, item.RombelID) {
+	if !utils.VerifyWaliKelasOnly(db, c, item.RombelID) {
 		return
 	}
 
@@ -598,11 +369,11 @@ func (ctrl *WaliKelasController) GetWaliNotes(c *gin.Context) {
 	semesterID := c.Query("semester_id")
 	db := config.DB
 
-	if !verifyWaliKelasOnly(db, c, rombelID) {
+	if !utils.VerifyWaliKelasOnly(db, c, rombelID) {
 		return
 	}
 
-	sem, err := GetActiveSemesterHelper(db, semesterID)
+	sem, err := services.ResolveSemester(db, semesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester aktif tidak ditemukan"})
 		return
@@ -663,7 +434,7 @@ func (ctrl *WaliKelasController) BatchSaveWaliNotes(c *gin.Context) {
 	}
 
 	db := config.DB
-	sem, err := GetActiveSemesterHelper(db, input.SemesterID)
+	sem, err := services.ResolveSemester(db, input.SemesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester aktif tidak ditemukan"})
 		return
@@ -676,7 +447,7 @@ func (ctrl *WaliKelasController) BatchSaveWaliNotes(c *gin.Context) {
 	}
 
 	// Security: Verify user is strictly Wali Kelas of this rombel
-	if !verifyWaliKelasOnly(db, c, input.RombelID) {
+	if !utils.VerifyWaliKelasOnly(db, c, input.RombelID) {
 		return
 	}
 

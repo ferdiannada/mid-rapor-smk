@@ -12,6 +12,7 @@ import (
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
 	"rapor-smk-backend/services"
+	"rapor-smk-backend/utils"
 )
 
 type GradeController struct {
@@ -24,20 +25,9 @@ func NewGradeController() *GradeController {
 	}
 }
 
-// GetActiveSemesterHelper retrieves active semester or specified semester ID
+// GetActiveSemesterHelper retrieves active semester or specified semester ID (delegates to services.ResolveSemester)
 func GetActiveSemesterHelper(db *gorm.DB, reqSemID string) (*models.Semester, error) {
-	var sem models.Semester
-	if reqSemID != "" {
-		if err := db.Where("id = ?", reqSemID).First(&sem).Error; err != nil {
-			return nil, err
-		}
-		return &sem, nil
-	}
-
-	if err := db.Where("is_active = true").First(&sem).Error; err != nil {
-		return nil, err
-	}
-	return &sem, nil
+	return services.ResolveSemester(db, reqSemID)
 }
 
 // GetGradesByRombelAndSubject returns student list with TP scores and final grades
@@ -47,7 +37,7 @@ func (ctrl *GradeController) GetGradesByRombelAndSubject(c *gin.Context) {
 	semesterID := c.Query("semester_id")
 	db := config.DB
 
-	sem, err := GetActiveSemesterHelper(db, semesterID)
+	sem, err := services.ResolveSemester(db, semesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"status":  "error",
@@ -56,27 +46,8 @@ func (ctrl *GradeController) GetGradesByRombelAndSubject(c *gin.Context) {
 		return
 	}
 
-	// Access Control: Admin OR assigned teacher for (guru, subject, rombel) OR wali kelas of rombel
-	userRole, _ := c.Get("user_role")
-	if userRole != string(models.RoleAdmin) {
-		userID, exists := c.Get("user_id")
-		if !exists {
-			c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Sesi tidak valid"})
-			return
-		}
-		var isAssigned int64
-		db.Model(&models.TeachingAssignment{}).Where("guru_id = ? AND subject_id = ? AND rombel_id = ?", userID, subjectID, rombelID).Count(&isAssigned)
-		if isAssigned == 0 {
-			var isWali int64
-			db.Model(&models.Rombel{}).Where("id = ? AND wali_kelas_id = ?", rombelID, userID).Count(&isWali)
-			if isWali == 0 {
-				c.JSON(http.StatusForbidden, gin.H{
-					"status":  "error",
-					"message": "Akses ditolak: Anda tidak memiliki hak akses melihat nilai kelas/mapel ini",
-				})
-				return
-			}
-		}
+	if !utils.VerifyGradeAccess(db, c, rombelID, subjectID) {
+		return
 	}
 
 	// 1. Get Subject details
@@ -103,6 +74,7 @@ func (ctrl *GradeController) GetGradesByRombelAndSubject(c *gin.Context) {
 	var tps []models.LearningObjective
 	var assignedGuruID string
 
+	userRole, _ := c.Get("user_role")
 	if userRole == string(models.RoleGuru) {
 		if uid, exists := c.Get("user_id"); exists && uid != nil {
 			if uidStr, ok := uid.(string); ok && uidStr != "" {
@@ -252,7 +224,7 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 	}
 
 	db := config.DB
-	sem, err := GetActiveSemesterHelper(db, input.SemesterID)
+	sem, err := services.ResolveSemester(db, input.SemesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"status":  "error",

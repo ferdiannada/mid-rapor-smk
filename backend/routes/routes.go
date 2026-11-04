@@ -106,28 +106,28 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 			protected.DELETE("/learning-objectives/:id", tpCtrl.Delete)
 
 			// Grades (Input Nilai Formatif & Sumatif TP)
-			protected.GET("/grades/:rombel_id/:subject_id", gradeCtrl.GetGradesByRombelAndSubject)
+			protected.GET("/grades/:rombel_id/:subject_id", middleware.RequireGradeAccess("rombel_id", "subject_id"), gradeCtrl.GetGradesByRombelAndSubject)
 			protected.POST("/grades/batch", gradeCtrl.BatchSaveGrades)
 			protected.POST("/grades/generate-descriptions", gradeCtrl.GenerateAutoDescriptions)
 
 			// Wali Kelas & Rekap Nilai
-			protected.GET("/wali-kelas/:rombel_id/recap", waliKelasCtrl.GetRecap)
-			protected.GET("/attendance/:rombel_id", waliKelasCtrl.GetAttendance)
+			protected.GET("/wali-kelas/:rombel_id/recap", middleware.RequireWaliKelasOrAdmin("rombel_id"), waliKelasCtrl.GetRecap)
+			protected.GET("/attendance/:rombel_id", middleware.RequireWaliKelasOnly("rombel_id"), waliKelasCtrl.GetAttendance)
 			protected.POST("/attendance/batch", waliKelasCtrl.BatchSaveAttendance)
-			protected.GET("/extracurriculars/:rombel_id", waliKelasCtrl.GetExtracurriculars)
+			protected.GET("/extracurriculars/:rombel_id", middleware.RequireWaliKelasOnly("rombel_id"), waliKelasCtrl.GetExtracurriculars)
 			protected.POST("/extracurriculars", waliKelasCtrl.SaveExtracurricular)
 			protected.DELETE("/extracurriculars/:id", waliKelasCtrl.DeleteExtracurricular)
-			protected.GET("/wali-notes/:rombel_id", waliKelasCtrl.GetWaliNotes)
+			protected.GET("/wali-notes/:rombel_id", middleware.RequireWaliKelasOnly("rombel_id"), waliKelasCtrl.GetWaliNotes)
 			protected.POST("/wali-notes/batch", waliKelasCtrl.BatchSaveWaliNotes)
 
 			// Progress Input Nilai
 			protected.GET("/dashboard/grade-progress", reportCtrl.GetGradeProgress)
 
 			// Rapor Siswa & Cetak PDF / ZIP
-			protected.GET("/reports/:student_id/preview", reportCtrl.GetStudentReportPreview)
-			protected.GET("/reports/:student_id/html", reportCtrl.GetStudentReportHTML)
-			protected.GET("/reports/:student_id/pdf", reportCtrl.GetStudentReportPDF)
-			protected.GET("/reports/rombel/:rombel_id/zip", reportCtrl.GetRombelReportZip)
+			protected.GET("/reports/:student_id/preview", middleware.RequireStudentReportAccess("student_id"), reportCtrl.GetStudentReportPreview)
+			protected.GET("/reports/:student_id/html", middleware.RequireStudentReportAccess("student_id"), reportCtrl.GetStudentReportHTML)
+			protected.GET("/reports/:student_id/pdf", middleware.RequireStudentReportAccess("student_id"), reportCtrl.GetStudentReportPDF)
+			protected.GET("/reports/rombel/:rombel_id/zip", middleware.RequireRombelReportAccess("rombel_id"), reportCtrl.GetRombelReportZip)
 
 			// Admin Only
 			adminOnly := protected.Group("/admin")

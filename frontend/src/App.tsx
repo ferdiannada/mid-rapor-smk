@@ -8,6 +8,7 @@ import { Sidebar } from './components/Sidebar';
 import { Navbar } from './components/Navbar';
 import { MobileBottomNav } from './components/layout/MobileBottomNav';
 import { InPlaceReauthModal } from './components/common/InPlaceReauthModal';
+import { SyncProgressWidget } from './components/common/SyncProgressWidget';
 
 // Code Splitting / Lazy Loaded Pages
 const Login = lazy(() => import('./pages/Login').then((m) => ({ default: m.Login })));
@@ -129,6 +130,9 @@ const ProtectedLayout: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
       {/* In-Place Re-Authentication Dialog on Session Expiration */}
       <InPlaceReauthModal />
+
+      {/* Real-time Offline & Sync Progress Indicator Bar & Widget */}
+      <SyncProgressWidget />
     </div>
   );
 };

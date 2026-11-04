@@ -8,10 +8,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/singleflight"
-	"gorm.io/gorm"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
 	"rapor-smk-backend/services"
+	"rapor-smk-backend/utils"
 )
 
 var progressSF singleflight.Group
@@ -26,66 +26,13 @@ func NewReportController() *ReportController {
 	}
 }
 
-// verifyRombelReportAccess checks that user is Admin OR Wali Kelas of rombelID OR teaches in that rombel
-func verifyRombelReportAccess(db *gorm.DB, c *gin.Context, rombelID string) bool {
-	userRole, _ := c.Get("user_role")
-	if userRole == string(models.RoleAdmin) {
-		return true
-	}
-	userID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Sesi tidak valid"})
-		return false
-	}
-
-	// 1. Is user wali kelas of this rombel?
-	var rombelCount int64
-	db.Model(&models.Rombel{}).Where("id = ? AND wali_kelas_id = ?", rombelID, userID).Count(&rombelCount)
-	if rombelCount > 0 {
-		return true
-	}
-
-	// 2. Or is user a teacher assigned to this rombel?
-	var assignCount int64
-	db.Model(&models.TeachingAssignment{}).Where("rombel_id = ? AND guru_id = ?", rombelID, userID).Count(&assignCount)
-	if assignCount > 0 {
-		return true
-	}
-
-	c.JSON(http.StatusForbidden, gin.H{
-		"status":  "error",
-		"message": "Akses ditolak: Anda bukan Wali Kelas atau Guru yang mengajar di rombel ini",
-	})
-	return false
-}
-
-// verifyStudentReportAccess checks that user is Admin OR Wali Kelas of student's rombel OR teaches student's rombel
-func verifyStudentReportAccess(db *gorm.DB, c *gin.Context, studentID string) bool {
-	userRole, _ := c.Get("user_role")
-	if userRole == string(models.RoleAdmin) {
-		return true
-	}
-	if _, exists := c.Get("user_id"); !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Sesi tidak valid"})
-		return false
-	}
-
-	var student models.Student
-	if err := db.Select("id, rombel_id").Where("id = ?", studentID).First(&student).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data siswa tidak ditemukan"})
-		return false
-	}
-
-	return verifyRombelReportAccess(db, c, student.RombelID)
-}
-
 // GetStudentReportPreview returns JSON payload of the entire student report
 func (ctrl *ReportController) GetStudentReportPreview(c *gin.Context) {
 	studentID := c.Param("student_id")
 	semesterID := c.Query("semester_id")
 	db := config.DB
 
-	if !verifyStudentReportAccess(db, c, studentID) {
+	if !utils.VerifyStudentReportAccess(db, c, studentID) {
 		return
 	}
 
@@ -110,7 +57,7 @@ func (ctrl *ReportController) GetStudentReportHTML(c *gin.Context) {
 	semesterID := c.Query("semester_id")
 	db := config.DB
 
-	if !verifyStudentReportAccess(db, c, studentID) {
+	if !utils.VerifyStudentReportAccess(db, c, studentID) {
 		return
 	}
 
@@ -136,7 +83,7 @@ func (ctrl *ReportController) GetStudentReportPDF(c *gin.Context) {
 	semesterID := c.Query("semester_id")
 	db := config.DB
 
-	if !verifyStudentReportAccess(db, c, studentID) {
+	if !utils.VerifyStudentReportAccess(db, c, studentID) {
 		return
 	}
 
@@ -158,7 +105,7 @@ func (ctrl *ReportController) GetStudentReportPDF(c *gin.Context) {
 		return
 	}
 
-	pdfBytes, err := ctrl.reportService.GeneratePDF(htmlContent)
+	pdfBytes, err := ctrl.reportService.GeneratePDFWithContext(c.Request.Context(), htmlContent)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
@@ -181,7 +128,7 @@ func (ctrl *ReportController) GetRombelReportZip(c *gin.Context) {
 	semesterID := c.Query("semester_id")
 	db := config.DB
 
-	if !verifyRombelReportAccess(db, c, rombelID) {
+	if !utils.VerifyRombelReportAccess(db, c, rombelID) {
 		return
 	}
 
@@ -198,7 +145,7 @@ func (ctrl *ReportController) GetRombelReportZip(c *gin.Context) {
 	c.Header("Pragma", "no-cache")
 	c.Header("Expires", "0")
 
-	_, err := ctrl.reportService.StreamRombelZip(db, rombelID, semesterID, c.Writer)
+	_, err := ctrl.reportService.StreamRombelZipWithContext(c.Request.Context(), db, rombelID, semesterID, c.Writer)
 	if err != nil {
 		_ = c.Error(err)
 		return

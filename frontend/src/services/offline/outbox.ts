@@ -100,6 +100,17 @@ class OutboxSyncWorker {
     }
   }
 
+  private getItemTitle(item: OutboxItem): string {
+    if (item.action === 'SAVE_GRADES') {
+      return 'Menyinkronkan Nilai Siswa';
+    } else if (item.action === 'SAVE_ATTENDANCE') {
+      return 'Menyinkronkan Presensi Siswa';
+    } else if (item.action === 'SAVE_WALI_NOTES') {
+      return 'Menyinkronkan Catatan Wali Kelas';
+    }
+    return 'Menyinkronkan Data';
+  }
+
   private async executeSequentialFlush(): Promise<void> {
     if (this.isProcessing) return;
     this.isProcessing = true;
@@ -108,21 +119,65 @@ class OutboxSyncWorker {
       const items = await getPendingOutbox();
       if (items.length === 0) return;
 
-      const initialCount = await getUnsyncedCount();
-      this.emit({ type: 'SYNC_STARTED', unsyncedCount: initialCount });
+      const totalItems = items.length;
+      this.emit({
+        type: 'SYNC_STARTED',
+        unsyncedCount: totalItems,
+        progress: {
+          current: 0,
+          total: totalItems,
+          percentage: 0,
+          currentItemTitle: 'Menyiapkan sinkronisasi data...',
+        },
+      });
 
+      let processedCount = 0;
       for (const item of items) {
         // Pastikan koneksi masih hidup sebelum memproses tiap item
         if (!connectionManager.isOnline) break;
 
-        await this.processSingleItem(item);
+        const title = this.getItemTitle(item);
+        this.emit({
+          type: 'SYNC_PROGRESS',
+          unsyncedCount: totalItems - processedCount,
+          progress: {
+            current: processedCount + 1,
+            total: totalItems,
+            percentage: Math.round((processedCount / totalItems) * 100),
+            currentItemTitle: title,
+          },
+        });
+
+        const success = await this.processSingleItem(item);
+        if (success) {
+          processedCount++;
+        }
       }
 
       const finalCount = await getUnsyncedCount();
-      this.emit({
-        type: finalCount === 0 ? 'SYNC_COMPLETED' : 'QUEUE_UPDATED',
-        unsyncedCount: finalCount,
-      });
+      if (finalCount === 0) {
+        this.emit({
+          type: 'SYNC_COMPLETED',
+          unsyncedCount: 0,
+          progress: {
+            current: totalItems,
+            total: totalItems,
+            percentage: 100,
+            currentItemTitle: 'Semua data offline berhasil tersimpan di server',
+          },
+        });
+      } else {
+        this.emit({
+          type: 'QUEUE_UPDATED',
+          unsyncedCount: finalCount,
+          progress: {
+            current: processedCount,
+            total: totalItems,
+            percentage: Math.round((processedCount / totalItems) * 100),
+            currentItemTitle: `${finalCount} data menunggu dicoba ulang`,
+          },
+        });
+      }
       this.broadcastChange();
     } finally {
       this.isProcessing = false;
@@ -181,6 +236,13 @@ class OutboxSyncWorker {
             })
           );
         }
+        return false;
+      }
+
+      if (response.status === 409) {
+        // Sedang diproses oleh request paralel lain di server (in-flight lock)
+        // Biarkan berstatus PENDING agar di-retry pada putaran berikutnya
+        await updateOutboxStatus(item.id, 'PENDING', 'Sedang diproses oleh server, menunggu konfirmasi...');
         return false;
       }
 

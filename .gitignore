@@ -1,5 +1,6 @@
 # Binaries & Build Output
 backend/main
+backend/server
 backend/bin/
 backend/tmp/
 *.exe
@@ -11,6 +12,8 @@ dist/
 dist-ssr/
 frontend/dist/
 frontend/dist-ssr/
+dev-dist/
+frontend/dev-dist/
 
 # Environment Variables & Secrets
 .env

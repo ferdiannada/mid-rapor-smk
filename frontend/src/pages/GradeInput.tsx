@@ -12,7 +12,6 @@ import {
   TrendingUp,
   RefreshCw,
   Target,
-  Check,
   SlidersHorizontal,
   Wifi,
   WifiOff,
@@ -23,15 +22,19 @@ import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
 import { gradeService } from '../services/grade.service';
 import { useOfflineSync } from '../hooks/useOfflineSync';
+import { cleanTpDescription } from '../utils/curriculum';
 import {
   saveDraft,
   getDraft,
   deleteDraft,
   enqueueOutbox,
   outboxWorker,
+  saveMasterCache,
+  getMasterCache,
 } from '../services/offline';
 import {
   Rombel,
+  Student,
   Subject,
   TeachingAssignment,
   LearningObjective,
@@ -39,55 +42,7 @@ import {
 } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
-
-interface LocalStudentGrade {
-  student_id: string;
-  student_name: string;
-  nisn: string;
-  nis?: string;
-  grade_id?: string;
-  tp_scores: Record<string, number>; // tp_id -> score
-  nilai_akhir: number;
-  deskripsi_capaian: string;
-}
-
-// Clean redundant teacher assessment prefixes for natural sentence formulation
-function cleanTpDescription(raw: string): string {
-  let desc = (raw || '').trim().replace(/\.+$/, '');
-  const lower = desc.toLowerCase();
-
-  const prefixes = [
-    'menunjukkan penguasaan yang sangat baik dalam ',
-    'menunjukkan penguasaan yang baik dalam ',
-    'menunjukkan penguasaan dalam ',
-    'peserta didik mampu ',
-    'siswa mampu ',
-    'dapat ',
-    'mampu ',
-  ];
-
-  for (const prefix of prefixes) {
-    if (lower.startsWith(prefix)) {
-      desc = desc.substring(prefix.length).trim();
-      break;
-    }
-  }
-
-  if (!desc) return '';
-
-  const words = desc.split(/\s+/);
-  if (words.length > 0) {
-    const firstWord = words[0];
-    const isAllUpper =
-      firstWord.length >= 2 &&
-      firstWord.split('').every((char) => (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9'));
-    if (!isAllUpper && desc.length > 1) {
-      desc = desc[0].toLowerCase() + desc.slice(1);
-    }
-  }
-
-  return desc;
-}
+import { GradeStudentRow, LocalStudentGrade } from '../components/grade/GradeStudentRow';
 
 // Client-side Kurikulum Merdeka description generator
 function generateLocalDeskripsiCapaian(
@@ -263,9 +218,9 @@ export const GradeInput: React.FC = () => {
           }
         } catch (fetchErr) {
           // Fallback ke cache lokal jika server tidak dapat dijangkau
-          const cachedRombels = await getDraft<Rombel[]>('cache:rombels');
-          const cachedSubjects = await getDraft<Subject[]>('cache:subjects');
-          const cachedAssignments = await getDraft<TeachingAssignment[]>('cache:assignments');
+          const cachedRombels = (await getMasterCache<Rombel[]>('rombels')) || (await getDraft<Rombel[]>('cache:rombels'));
+          const cachedSubjects = (await getMasterCache<Subject[]>('subjects')) || (await getDraft<Subject[]>('cache:subjects'));
+          const cachedAssignments = (await getMasterCache<TeachingAssignment[]>('assignments')) || (await getDraft<TeachingAssignment[]>('cache:assignments'));
 
           if (cachedRombels && cachedRombels.length > 0) {
             activeRombels = cachedRombels;
@@ -415,6 +370,8 @@ export const GradeInput: React.FC = () => {
           selectedRombelId,
           selectedSubjectId
         );
+        // Simpan salinan lembar nilai ke master_cache untuk antisipasi offline berikutnya
+        saveMasterCache(`grade_sheet:${selectedRombelId}:${selectedSubjectId}`, res);
       } catch (fetchErr: any) {
         // Jika fetch ke server gagal (offline atau gangguan jaringan)
         if (localDraft && localDraft.studentsGrades && localDraft.studentsGrades.length > 0) {
@@ -430,7 +387,47 @@ export const GradeInput: React.FC = () => {
           setLoading(false);
           return;
         }
-        throw fetchErr;
+
+        // Coba pulihkan dari master_cache jika ada
+        const cachedSheet = await getMasterCache<GradeSheetResponse>(`grade_sheet:${selectedRombelId}:${selectedSubjectId}`);
+        if (cachedSheet && cachedSheet.students && cachedSheet.students.length > 0) {
+          if (currentFetchId !== activeFetchIdRef.current) return;
+          res = cachedSheet;
+          setSuccessMessage('Mode Offline: Memuat lembar penilaian dari cache lokal komputer Anda.');
+        } else {
+          // Fallback kedua: Coba ambil daftar siswa dari master_cache
+          const cachedStudents = await getMasterCache<Student[]>(`students:${selectedRombelId}`);
+          if (cachedStudents && cachedStudents.length > 0) {
+            if (currentFetchId !== activeFetchIdRef.current) return;
+            const currentRombel = rombels.find((r) => r.id === selectedRombelId) || ({ id: selectedRombelId, name: 'Rombel' } as any);
+            const currentSub = subjects.find((s) => s.id === selectedSubjectId) || ({ id: selectedSubjectId, nama: 'Mata Pelajaran' } as any);
+            res = {
+              status: 'ok',
+              semester: { id: '', tahun_ajaran: '', semester: 1, is_active: true } as any,
+              rombel: currentRombel,
+              subject: currentSub,
+              learning_objectives: [],
+              students: cachedStudents.map((st) => ({
+                student_id: st.id,
+                student_name: st.name,
+                nisn: st.nisn || '',
+                nis: st.nis || '',
+                grade_id: '',
+                nilai_akhir: 0,
+                deskripsi_capaian: '',
+                tp_scores: [],
+              })),
+            };
+            setSuccessMessage('Mode Offline: Menggunakan daftar siswa tersimpan di perangkat.');
+          } else {
+            throw fetchErr;
+          }
+        }
+      }
+
+      // Pastikan res valid
+      if (!res) {
+        return;
       }
 
       // Discard response if a newer request has already been initiated
@@ -482,14 +479,14 @@ export const GradeInput: React.FC = () => {
         setLoading(false);
       }
     }
-  }, [selectedRombelId, selectedSubjectId, isAdmin, assignments]);
+  }, [selectedRombelId, selectedSubjectId, isAdmin, assignments, rombels, subjects]);
 
   useEffect(() => {
     fetchGradeSheet();
   }, [fetchGradeSheet]);
 
   // Handle toggling TP achievement (1 = Tercapai, 0 = Belum)
-  const handleToggleTp = (studentId: string, tpId: string) => {
+  const handleToggleTp = useCallback((studentId: string, tpId: string) => {
     isUserEditingRef.current = true;
     setStudentsGrades((prev) =>
       prev.map((student) => {
@@ -505,7 +502,7 @@ export const GradeInput: React.FC = () => {
         };
       })
     );
-  };
+  }, []);
 
   // Toggle all students for a specific TP column
   const handleToggleAllForTp = (tpId: string) => {
@@ -524,7 +521,7 @@ export const GradeInput: React.FC = () => {
   };
 
   // Toggle all TPs for a specific student row
-  const handleToggleAllForStudent = (studentId: string) => {
+  const handleToggleAllForStudent = useCallback((studentId: string) => {
     isUserEditingRef.current = true;
     setStudentsGrades((prev) =>
       prev.map((s) => {
@@ -541,10 +538,10 @@ export const GradeInput: React.FC = () => {
         };
       })
     );
-  };
+  }, [tps]);
 
   // Handle Nilai Akhir input change (0-100)
-  const handleNilaiAkhirChange = (studentId: string, valueStr: string) => {
+  const handleNilaiAkhirChange = useCallback((studentId: string, valueStr: string) => {
     isUserEditingRef.current = true;
     let val = parseFloat(valueStr);
     if (isNaN(val)) val = 0;
@@ -554,15 +551,15 @@ export const GradeInput: React.FC = () => {
     setStudentsGrades((prev) =>
       prev.map((student) => (student.student_id === studentId ? { ...student, nilai_akhir: val } : student))
     );
-  };
+  }, []);
 
   // Handle manual edit of description
-  const handleDescriptionChange = (studentId: string, desc: string) => {
+  const handleDescriptionChange = useCallback((studentId: string, desc: string) => {
     isUserEditingRef.current = true;
     setStudentsGrades((prev) =>
       prev.map((s) => (s.student_id === studentId ? { ...s, deskripsi_capaian: desc } : s))
     );
-  };
+  }, []);
 
   // Generate automated Kurikulum Merdeka descriptions (Offline & Online capable)
   const handleGenerateDescriptions = async () => {
@@ -1242,101 +1239,16 @@ export const GradeInput: React.FC = () => {
                 </tr>
               ) : (
                 filteredStudents.map((st, idx) => (
-                  <tr
+                  <GradeStudentRow
                     key={st.student_id}
-                    className="hover:bg-m3-surface-container/30 transition-colors group"
-                  >
-                    <td className="py-3.5 px-3 text-center text-m3-outline font-medium">{idx + 1}</td>
-                    <td className="py-3.5 px-4">
-                      <p className="font-bold text-m3-on-surface truncate">{st.student_name}</p>
-                      <div className="flex items-center gap-2 mt-0.5">
-                        <span className="text-[10px] text-m3-outline font-mono">NISN: {st.nisn || '-'}</span>
-                        {tps.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => handleToggleAllForStudent(st.student_id)}
-                            className="text-[10px] text-m3-primary hover:underline font-semibold cursor-pointer"
-                            title="Centang / batalkan semua TP untuk siswa ini"
-                          >
-                            Tandai Semua
-                          </button>
-                        )}
-                      </div>
-                    </td>
-
-                    {/* TP Checkmarks */}
-                    {tps.map((tp) => {
-                      const isChecked = (st.tp_scores[tp.id] || 0) >= 1;
-                      return (
-                        <td key={tp.id} className="py-2 px-2 text-center border-l border-m3-outline-variant/20">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleTp(st.student_id, tp.id)}
-                            aria-label={`${st.student_name}: ${tp.kode_tp} ${isChecked ? 'Tercapai' : 'Belum Tercapai'}`}
-                            title={`${tp.kode_tp}: ${isChecked ? 'Sudah Tercapai (Klik untuk batalkan)' : 'Belum Tercapai (Klik untuk centang)'}`}
-                            className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all min-h-[40px] min-w-[76px] cursor-pointer border ${
-                              isChecked
-                                ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100 shadow-xs ring-1 ring-emerald-400/30'
-                                : 'bg-m3-surface text-m3-on-surface-variant/70 border-m3-outline-variant/60 hover:bg-m3-surface-container hover:text-m3-on-surface'
-                            }`}
-                          >
-                            {isChecked ? (
-                              <>
-                                <Check className="w-4 h-4 text-emerald-700 stroke-[2.5]" />
-                                <span className="text-[11px]">Tercapai</span>
-                              </>
-                            ) : (
-                              <>
-                                <span className="w-3.5 h-3.5 rounded border border-m3-outline/40 flex items-center justify-center shrink-0" />
-                                <span className="text-[11px] text-m3-on-surface-variant/80">Belum</span>
-                              </>
-                            )}
-                          </button>
-                        </td>
-                      );
-                    })}
-
-                    {/* Nilai Akhir (Input Angka 0 - 100) */}
-                    <td className="py-2.5 px-3 text-center border-l border-m3-outline-variant/20">
-                      <div className="flex items-center justify-center gap-1.5">
-                        <input
-                          type="number"
-                          min="0"
-                          max="100"
-                          step="1"
-                          value={st.nilai_akhir > 0 ? st.nilai_akhir : ''}
-                          onChange={(e) => handleNilaiAkhirChange(st.student_id, e.target.value)}
-                          placeholder="0"
-                          title="Input Nilai Akhir Rapor (0-100)"
-                          className="w-16 px-2.5 py-2 text-center font-black text-xs rounded-xl border border-m3-outline bg-m3-surface focus:outline-none focus:border-m3-primary focus:ring-1 focus:ring-m3-primary text-m3-on-surface min-h-[40px]"
-                        />
-                        {st.nilai_akhir > 0 && (
-                          <span
-                            className={`hidden xl:inline-block px-1.5 py-0.5 rounded text-[10px] font-black ${
-                              st.nilai_akhir >= 85
-                                ? 'bg-emerald-100 text-emerald-950'
-                                : st.nilai_akhir >= 75
-                                ? 'bg-blue-100 text-blue-950'
-                                : 'bg-amber-100 text-amber-950'
-                            }`}
-                          >
-                            {st.nilai_akhir >= 85 ? 'A' : st.nilai_akhir >= 75 ? 'B' : 'C'}
-                          </span>
-                        )}
-                      </div>
-                    </td>
-
-                    {/* Deskripsi Capaian Textarea */}
-                    <td className="py-2 px-3 border-l border-m3-outline-variant/20">
-                      <textarea
-                        rows={2}
-                        value={st.deskripsi_capaian}
-                        onChange={(e) => handleDescriptionChange(st.student_id, e.target.value)}
-                        placeholder="Deskripsi capaian kompetensi siswa (isi manual atau gunakan tombol Auto Deskripsi)..."
-                        className="w-full px-3 py-2 text-xs leading-relaxed rounded-xl border border-m3-outline bg-m3-surface focus:outline-none focus:border-m3-primary focus:ring-1 focus:ring-m3-primary text-m3-on-surface"
-                      />
-                    </td>
-                  </tr>
+                    index={idx}
+                    student={st}
+                    tps={tps}
+                    onToggleTp={handleToggleTp}
+                    onToggleAllForStudent={handleToggleAllForStudent}
+                    onNilaiAkhirChange={handleNilaiAkhirChange}
+                    onDescriptionChange={handleDescriptionChange}
+                  />
                 ))
               )}
             </tbody>

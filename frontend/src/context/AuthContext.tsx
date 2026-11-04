@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { User } from '../types';
 import { authService } from '../services/auth.service';
+import { precacheMasterData } from '../services/offline';
 
 interface AuthContextType {
   user: User | null;
@@ -45,6 +46,13 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
     setIsLoading(false);
   }, []);
+
+  // Jalankan background pre-caching master data saat pengguna aktif
+  useEffect(() => {
+    if (user) {
+      precacheMasterData(user);
+    }
+  }, [user]);
 
   const login = async (identifier: string, password: string) => {
     const res = await authService.login(identifier, password);

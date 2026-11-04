@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { Link } from 'react-router-dom';
 import {
@@ -10,7 +10,6 @@ import {
   BookOpen,
   GraduationCap,
   BarChart3,
-  Clock,
   AlertCircle,
 } from 'lucide-react';
 import { masterService } from '../services/master.service';
@@ -30,11 +29,7 @@ export const Dashboard: React.FC = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    loadDashboardData();
-  }, []);
-
-  const loadDashboardData = async () => {
+  const loadDashboardData = useCallback(async () => {
     setIsLoading(true);
     setError(null);
     try {
@@ -49,13 +44,17 @@ export const Dashboard: React.FC = () => {
         const assignRes = await masterService.getMyTeachingAssignments();
         setMyAssignments(assignRes.assignments || []);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
       setError('Gagal memuat data dashboard. Silakan periksa koneksi atau coba lagi.');
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [user?.role]);
+
+  useEffect(() => {
+    loadDashboardData();
+  }, [loadDashboardData]);
 
   if (isLoading) {
     return (

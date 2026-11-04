@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import {
   Database,
   Server,
@@ -29,7 +29,6 @@ import {
   SyncOptions,
 } from "../types";
 import { M3Card, M3Button, M3TextField, M3Dialog } from "../components/m3";
-import { Skeleton } from "../components/common/Skeleton";
 
 export const DapodikSettings: React.FC = () => {
   // Config state
@@ -76,12 +75,7 @@ export const DapodikSettings: React.FC = () => {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [showDetails, setShowDetails] = useState(true);
 
-  // Load configs on mount
-  useEffect(() => {
-    loadAllData();
-  }, []);
-
-  const loadAllData = async () => {
+  const loadAllData = useCallback(async () => {
     setIsLoadingConfig(true);
     try {
       const [listRes, activeRes] = await Promise.all([
@@ -114,7 +108,12 @@ export const DapodikSettings: React.FC = () => {
     } finally {
       setIsLoadingConfig(false);
     }
-  };
+  }, []);
+
+  // Load configs on mount
+  useEffect(() => {
+    loadAllData();
+  }, [loadAllData]);
 
   const handleSwitchConnection = async (selectedId: string) => {
     if (!selectedId) return;

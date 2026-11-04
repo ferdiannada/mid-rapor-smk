@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Users,
   Search,
@@ -10,12 +10,7 @@ import {
   Trash2,
   ArrowRightLeft,
   AlertCircle,
-  CheckCircle2,
   ShieldCheck,
-  ChevronLeft,
-  ChevronRight,
-  ChevronsLeft,
-  ChevronsRight,
   Info,
   Filter,
 } from 'lucide-react';
@@ -25,34 +20,7 @@ import { Rombel, Student } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Card, M3Button, M3Chip, M3TextField, M3Dialog } from '../components/m3';
 import { Skeleton } from '../components/common/Skeleton';
-
-const getPaginationRange = (currentPage: number, totalPages: number): (number | string)[] => {
-  const delta = 1;
-  const range: number[] = [];
-
-  for (let i = 1; i <= totalPages; i++) {
-    if (i === 1 || i === totalPages || (i >= currentPage - delta && i <= currentPage + delta)) {
-      range.push(i);
-    }
-  }
-
-  const rangeWithDots: (number | string)[] = [];
-  let prev: number | null = null;
-
-  for (const page of range) {
-    if (prev !== null) {
-      if (page - prev === 2) {
-        rangeWithDots.push(prev + 1);
-      } else if (page - prev !== 1) {
-        rangeWithDots.push('...');
-      }
-    }
-    rangeWithDots.push(page);
-    prev = page;
-  }
-
-  return rangeWithDots;
-};
+import { PaginationBar } from '../components/common/PaginationBar';
 
 export const StudentList: React.FC = () => {
   const { user } = useAuth();
@@ -95,12 +63,7 @@ export const StudentList: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Load rombels on mount
-  useEffect(() => {
-    loadRombels();
-  }, []);
-
-  const loadRombels = async () => {
+  const loadRombels = useCallback(async () => {
     setIsLoadingRombels(true);
     try {
       const res = await masterService.getRombels();
@@ -110,32 +73,37 @@ export const StudentList: React.FC = () => {
         const firstWithStudents = list.find((r) => (r.student_count || 0) > 0);
         setSelectedRombelId(firstWithStudents ? firstWithStudents.id : list[0].id);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error(err);
     } finally {
       setIsLoadingRombels(false);
     }
-  };
+  }, [selectedRombelId]);
+
+  // Load rombels on mount
+  useEffect(() => {
+    loadRombels();
+  }, [loadRombels]);
+
+  const loadStudents = useCallback(async (rombelId: string, withInactive: boolean) => {
+    setIsLoadingStudents(true);
+    try {
+      const res = await masterService.getRombelStudents(rombelId, withInactive);
+      setStudents(res.students || []);
+      setActiveRombel(res.rombel || null);
+    } catch (err: unknown) {
+      console.error(err);
+    } finally {
+      setIsLoadingStudents(false);
+    }
+  }, []);
 
   // Load students when selected rombel or includeInactive changes
   useEffect(() => {
     if (selectedRombelId) {
       loadStudents(selectedRombelId, includeInactive);
     }
-  }, [selectedRombelId, includeInactive]);
-
-  const loadStudents = async (rombelId: string, withInactive: boolean) => {
-    setIsLoadingStudents(true);
-    try {
-      const res = await masterService.getRombelStudents(rombelId, withInactive);
-      setStudents(res.students || []);
-      setActiveRombel(res.rombel || null);
-    } catch (err: any) {
-      console.error(err);
-    } finally {
-      setIsLoadingStudents(false);
-    }
-  };
+  }, [selectedRombelId, includeInactive, loadStudents]);
 
   const filterableRombels = useMemo(() => {
     return rombels.filter((r) => (r.student_count || 0) > 0);
@@ -216,13 +184,6 @@ export const StudentList: React.FC = () => {
     const start = (safeCurrentPage - 1) * itemsPerPage;
     return filteredStudents.slice(start, start + itemsPerPage);
   }, [filteredStudents, safeCurrentPage, itemsPerPage]);
-
-  const startIndex = totalItems === 0 ? 0 : itemsPerPage <= 0 ? 1 : (safeCurrentPage - 1) * itemsPerPage + 1;
-  const endIndex = itemsPerPage <= 0 ? totalItems : Math.min(safeCurrentPage * itemsPerPage, totalItems);
-
-  const paginationRange = useMemo(() => {
-    return getPaginationRange(safeCurrentPage, totalPages);
-  }, [safeCurrentPage, totalPages]);
 
   // Modal Handlers
   const handleOpenAddModal = () => {
@@ -614,95 +575,16 @@ export const StudentList: React.FC = () => {
               </table>
 
               {/* M3 Pagination Toolbar */}
-              <div className="p-3.5 border-t border-m3-outline-variant/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs bg-m3-surface">
-                <div className="flex items-center gap-2 text-m3-on-surface-variant">
-                  <span>Baris per halaman:</span>
-                  <select
-                    value={itemsPerPage}
-                    onChange={(e) => setItemsPerPage(Number(e.target.value))}
-                    className="bg-m3-surface-container border border-m3-outline-variant rounded-lg px-2 py-1 text-xs text-m3-on-surface font-semibold outline-none cursor-pointer"
-                  >
-                    <option value={10}>10</option>
-                    <option value={20}>20</option>
-                    <option value={50}>50</option>
-                    <option value={0}>Semua</option>
-                  </select>
-                  <span>• Menampilkan {startIndex} - {endIndex} dari {totalItems} siswa</span>
-                </div>
-
-                {totalPages > 1 && (
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setCurrentPage(1)}
-                      disabled={safeCurrentPage === 1}
-                      className="p-1.5 rounded-lg border border-m3-outline-variant bg-m3-surface text-m3-on-surface hover:bg-m3-surface-container disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
-                      aria-label="Halaman Pertama"
-                    >
-                      <ChevronsLeft className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCurrentPage((p) => Math.max(p - 1, 1))}
-                      disabled={safeCurrentPage === 1}
-                      className="p-1.5 rounded-lg border border-m3-outline-variant bg-m3-surface text-m3-on-surface hover:bg-m3-surface-container disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
-                      aria-label="Halaman Sebelumnya"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-
-                    <div className="hidden sm:flex items-center gap-1">
-                      {paginationRange.map((page, pIdx) => {
-                        if (typeof page === 'string') {
-                          return (
-                            <span key={`dots-${pIdx}`} className="px-2 py-1 text-m3-outline select-none font-bold">
-                              ...
-                            </span>
-                          );
-                        }
-                        const isCurrent = page === safeCurrentPage;
-                        return (
-                          <button
-                            key={`page-${page}`}
-                            type="button"
-                            onClick={() => setCurrentPage(page)}
-                            className={`min-w-8 h-8 px-2 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                              isCurrent
-                                ? 'bg-m3-primary text-m3-on-primary shadow-xs'
-                                : 'bg-m3-surface border border-m3-outline-variant text-m3-on-surface hover:bg-m3-surface-container'
-                            }`}
-                          >
-                            {page}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <span className="sm:hidden px-2 text-xs font-bold text-m3-on-surface">
-                      {safeCurrentPage} / {totalPages}
-                    </span>
-
-                    <button
-                      type="button"
-                      onClick={() => setCurrentPage((p) => Math.min(p + 1, totalPages))}
-                      disabled={safeCurrentPage === totalPages}
-                      className="p-1.5 rounded-lg border border-m3-outline-variant bg-m3-surface text-m3-on-surface hover:bg-m3-surface-container disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
-                      aria-label="Halaman Selanjutnya"
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCurrentPage(totalPages)}
-                      disabled={safeCurrentPage === totalPages}
-                      className="p-1.5 rounded-lg border border-m3-outline-variant bg-m3-surface text-m3-on-surface hover:bg-m3-surface-container disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
-                      aria-label="Halaman Terakhir"
-                    >
-                      <ChevronsRight className="w-4 h-4" />
-                    </button>
-                  </div>
-                )}
-              </div>
+              <PaginationBar
+                currentPage={safeCurrentPage}
+                totalPages={totalPages}
+                totalItems={totalItems}
+                pageSize={itemsPerPage}
+                pageSizeOptions={[10, 20, 50, 0]}
+                itemLabel="siswa"
+                onPageChange={setCurrentPage}
+                onPageSizeChange={setItemsPerPage}
+              />
             </div>
           )}
         </M3Card>

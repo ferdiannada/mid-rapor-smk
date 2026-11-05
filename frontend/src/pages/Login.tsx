@@ -7,13 +7,10 @@ import {
   Eye,
   EyeOff,
   AlertCircle,
-  HelpCircle,
   X,
   Loader2,
-  ShieldCheck,
 } from 'lucide-react';
 import { M3Button, M3TextField } from '../components/m3';
-import { Modal } from '../components/Modal';
 
 export const Login: React.FC = () => {
   const { login } = useAuth();
@@ -24,7 +21,6 @@ export const Login: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [showHelpModal, setShowHelpModal] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,37 +91,25 @@ export const Login: React.FC = () => {
             leadingIcon={<Mail className="w-4 h-4" />}
           />
 
-          <div className="space-y-1">
-            <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-semibold text-m3-on-surface-variant">Kata Sandi</span>
+          <M3TextField
+            label="Kata Sandi"
+            type={showPassword ? 'text' : 'password'}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            required
+            placeholder="Masukkan kata sandi..."
+            leadingIcon={<KeyRound className="w-4 h-4" />}
+            trailingIcon={
               <button
                 type="button"
-                onClick={() => setShowHelpModal(true)}
-                className="text-[11px] font-semibold text-m3-primary hover:bg-m3-primary-container/40 px-2 py-0.5 rounded-full transition-colors cursor-pointer inline-flex items-center gap-1"
+                onClick={() => setShowPassword(!showPassword)}
+                aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
+                className="p-1 text-m3-outline hover:text-m3-on-surface rounded-full cursor-pointer transition-colors"
               >
-                <HelpCircle className="w-3 h-3" />
-                Bantuan Akun
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
-            </div>
-            <M3TextField
-              type={showPassword ? 'text' : 'password'}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-              placeholder="Masukkan kata sandi..."
-              leadingIcon={<KeyRound className="w-4 h-4" />}
-              trailingIcon={
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  aria-label={showPassword ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi'}
-                  className="p-1 text-m3-outline hover:text-m3-on-surface rounded-full cursor-pointer transition-colors"
-                >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              }
-            />
-          </div>
+            }
+          />
 
           <div className="pt-2">
             <M3Button
@@ -146,37 +130,6 @@ export const Login: React.FC = () => {
           <p>© 2026 Rapor SMK • Terintegrasi Dapodik</p>
         </div>
       </div>
-
-      {/* Help Modal */}
-      <Modal isOpen={showHelpModal} onClose={() => setShowHelpModal(false)} title="Format Akun Masuk">
-        <div className="space-y-4 text-xs sm:text-sm text-m3-on-surface">
-          <div className="p-4 rounded-2xl bg-m3-primary-container text-m3-on-primary-container space-y-2">
-            <h4 className="font-bold flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-m3-primary" /> Akun Administrator
-            </h4>
-            <p className="text-xs leading-relaxed">
-              Username: <code className="bg-white/60 text-m3-on-primary-container px-1 py-0.5 rounded font-mono font-bold">admin</code>
-              <br />
-              Kata Sandi Default: <code className="bg-white/60 text-m3-on-primary-container px-1 py-0.5 rounded font-mono font-bold">admin123</code>
-            </p>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-m3-surface-container space-y-2">
-            <h4 className="font-bold flex items-center gap-2">
-              <KeyRound className="w-4 h-4 text-m3-secondary" /> Akun Guru & Wali Kelas
-            </h4>
-            <p className="text-xs text-m3-on-surface-variant leading-relaxed">
-              Akun guru otomatis dibuat setelah sinkronisasi Dapodik. Gunakan <strong>NIP</strong> atau <strong>NIK</strong> Anda sebagai username dan kata sandi awal.
-            </p>
-          </div>
-
-          <div className="pt-2 flex justify-end">
-            <M3Button variant="filled" size="sm" onClick={() => setShowHelpModal(false)}>
-              Mengerti
-            </M3Button>
-          </div>
-        </div>
-      </Modal>
     </div>
   );
 };

@@ -367,16 +367,12 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 		kotaSekolah = schoolProfile.KabupatenKota
 	}
 
-	kopBaris1 := "PEMERINTAH PROVINSI DAERAH KHUSUS IBUKOTA JAKARTA"
-	kopBaris2 := "DINAS PENDIDIKAN"
+	kopBaris1 := ""
+	kopBaris2 := ""
 	kopBaris3 := ""
 	if hasSchoolProfile {
-		if schoolProfile.KopBaris1 != "" {
-			kopBaris1 = schoolProfile.KopBaris1
-		}
-		if schoolProfile.KopBaris2 != "" {
-			kopBaris2 = schoolProfile.KopBaris2
-		}
+		kopBaris1 = schoolProfile.KopBaris1
+		kopBaris2 = schoolProfile.KopBaris2
 		kopBaris3 = schoolProfile.KopBaris3
 	}
 
@@ -1122,16 +1118,12 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 		kotaSekolah = schoolProfile.KabupatenKota
 	}
 
-	kopBaris1 := "PEMERINTAH PROVINSI DAERAH KHUSUS IBUKOTA JAKARTA"
-	kopBaris2 := "DINAS PENDIDIKAN"
+	kopBaris1 := ""
+	kopBaris2 := ""
 	kopBaris3 := ""
 	if hasSchoolProfile {
-		if schoolProfile.KopBaris1 != "" {
-			kopBaris1 = schoolProfile.KopBaris1
-		}
-		if schoolProfile.KopBaris2 != "" {
-			kopBaris2 = schoolProfile.KopBaris2
-		}
+		kopBaris1 = schoolProfile.KopBaris1
+		kopBaris2 = schoolProfile.KopBaris2
 		kopBaris3 = schoolProfile.KopBaris3
 	}
 

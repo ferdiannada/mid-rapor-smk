@@ -79,6 +79,9 @@ func (ctrl *SchoolController) UpdateProfile(c *gin.Context) {
 		return
 	}
 
+	input.NamaSekolah = namaSekolah
+	input.NPSN = npsn
+
 	currentUserID, _ := c.Get("userID")
 	currentUserIDStr, _ := currentUserID.(string)
 
@@ -100,20 +103,18 @@ func (ctrl *SchoolController) UpdateProfile(c *gin.Context) {
 		existing = input
 	} else {
 		input.ID = existing.ID
+		input.CreatedAt = existing.CreatedAt
 		input.UpdatedAt = time.Now()
 		input.UpdatedBy = currentUserIDStr
-		if err := db.Model(&existing).Updates(&input).Error; err != nil {
+		// Select("*").Omit("id", "created_at") memastikan field bernilai kosong (seperti string kosong "")
+		// tetap diperbarui ke database dan tidak dilewati oleh mekanisme default GORM.
+		if err := db.Model(&existing).Select("*").Omit("id", "created_at").Updates(&input).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"status":  "error",
 				"message": "Gagal memperbarui identitas sekolah: " + err.Error(),
 			})
 			return
 		}
-		// Explicitly update logo fields to allow removing/clearing logos
-		_ = db.Model(&existing).Updates(map[string]interface{}{
-			"logo_kiri":  input.LogoKiri,
-			"logo_kanan": input.LogoKanan,
-		}).Error
 		_ = db.First(&existing, "id = ?", existing.ID)
 	}
 

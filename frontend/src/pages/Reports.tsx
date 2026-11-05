@@ -24,6 +24,52 @@ import {
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
 
+const formatNisNisn = (st?: { nis?: string; nisn?: string }) => {
+  if (!st) return '-';
+  const nis = st.nis && st.nis.trim() !== '-' ? st.nis.trim() : '';
+  const nisn = st.nisn && st.nisn.trim() !== '-' ? st.nisn.trim() : '';
+  if (nis && nisn) return `${nis} / ${nisn}`;
+  if (nis) return nis;
+  if (nisn) return nisn;
+  return '-';
+};
+
+const formatSchoolAddress = (data: StudentReportData) => {
+  let addr = (data.sekolah_alamat || '').replace(/,\s*Indonesia$/i, '').trim();
+  if (!addr) return '-';
+  const lower = addr.toLowerCase();
+  if (data.sekolah_kecamatan && !lower.includes(data.sekolah_kecamatan.toLowerCase())) {
+    addr += `, Kec. ${data.sekolah_kecamatan}`;
+  }
+  if (data.sekolah_kabupaten && !lower.includes(data.sekolah_kabupaten.toLowerCase())) {
+    addr += `, ${data.sekolah_kabupaten}`;
+  }
+  if (data.sekolah_provinsi && !lower.includes(data.sekolah_provinsi.toLowerCase())) {
+    addr += `, ${data.sekolah_provinsi}`;
+  }
+  if (data.sekolah_kode_pos && !addr.includes(data.sekolah_kode_pos)) {
+    addr += ` ${data.sekolah_kode_pos}`;
+  }
+  return addr;
+};
+
+const formatContactInfo = (data: StudentReportData) => {
+  const parts: string[] = [];
+  if (data.sekolah_telepon?.trim()) parts.push(`Telp: ${data.sekolah_telepon.trim()}`);
+  if (data.sekolah_email?.trim()) parts.push(`Email: ${data.sekolah_email.trim()}`);
+  if (data.sekolah_website?.trim()) parts.push(`Web: ${data.sekolah_website.trim()}`);
+  if (data.sekolah_npsn?.trim()) parts.push(`NPSN: ${data.sekolah_npsn.trim()}`);
+  if (data.sekolah_nss?.trim()) parts.push(`NSS: ${data.sekolah_nss.trim()}`);
+  return parts.join(' • ');
+};
+
+const formatNip = (nip?: string) => {
+  if (!nip || nip.trim() === '' || nip.trim() === '-') return '-';
+  const clean = nip.trim();
+  if (clean.length === 16 && /^\d+$/.test(clean)) return '-';
+  return clean;
+};
+
 export const Reports: React.FC = () => {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
@@ -525,22 +571,23 @@ export const Reports: React.FC = () => {
                           {reportData.kop_baris_3}
                         </h4>
                       )}
-                      <h1 className="text-base sm:text-lg font-black uppercase m-0.5 tracking-wide text-black leading-tight">
+                      <h2 className="text-sm sm:text-base md:text-lg font-bold uppercase tracking-wider m-0 text-black leading-tight">
+                        LAPORAN HASIL BELAJAR PESERTA DIDIK
+                      </h2>
+                      <h3 className="text-xs sm:text-sm font-bold uppercase tracking-wider m-0 mt-0.5 text-black leading-tight">
+                        KURIKULUM MERDEKA
+                      </h3>
+                      <h1 className="text-sm sm:text-base font-bold uppercase m-0.5 mt-1 tracking-wide text-black leading-tight">
                         {reportData.sekolah_nama}
                       </h1>
-                      <p className="text-[10.5px] italic text-slate-700 m-0 leading-tight">
-                        {reportData.sekolah_alamat}
-                        {reportData.sekolah_kecamatan ? `, Kec. ${reportData.sekolah_kecamatan}` : ''}
-                        {reportData.sekolah_kabupaten ? `, ${reportData.sekolah_kabupaten}` : ''}
-                        {reportData.sekolah_kode_pos ? ` ${reportData.sekolah_kode_pos}` : ''}
+                      <p className="text-[11px] sm:text-xs text-slate-800 m-0 leading-tight mt-1">
+                        {formatSchoolAddress(reportData)}
                       </p>
-                      <p className="text-[10px] text-slate-600 m-0 leading-tight">
-                        {reportData.sekolah_telepon ? `Telp: ${reportData.sekolah_telepon} ` : ''}
-                        {reportData.sekolah_email ? `• Email: ${reportData.sekolah_email} ` : ''}
-                        {reportData.sekolah_website ? `• Web: ${reportData.sekolah_website} ` : ''}
-                        • NPSN: {reportData.sekolah_npsn}
-                        {reportData.sekolah_nss ? ` • NSS: ${reportData.sekolah_nss}` : ''}
-                      </p>
+                      {formatContactInfo(reportData) && (
+                        <p className="text-[10px] sm:text-[11px] text-slate-700 m-0 leading-tight mt-0.5">
+                          {formatContactInfo(reportData)}
+                        </p>
+                      )}
                     </div>
 
                     {reportData.logo_kanan ? (
@@ -557,40 +604,56 @@ export const Reports: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Judul Dokumen */}
-                <div className="text-center mb-5">
-                  <h2 className="text-sm font-bold uppercase underline m-0">
-                    {reportData.jenis_rapor}
-                  </h2>
-                  <p className="text-xs font-bold uppercase text-slate-700 m-0">
-                    Kurikulum Merdeka • Tahun Ajaran {reportData.tahun_ajaran}
-                  </p>
-                </div>
-
                 {/* Identitas Siswa */}
                 <table className="w-full text-xs mb-5 border-collapse">
                   <tbody>
                     <tr>
-                      <td className="w-[18%] py-0.5">Nama Peserta Didik</td>
-                      <td className="w-[2%] py-0.5">:</td>
-                      <td className="w-[40%] font-bold py-0.5">
+                      <td className="w-[18%] py-0.5 align-top">Nama Peserta Didik</td>
+                      <td className="w-[2%] py-0.5 align-top">:</td>
+                      <td className="w-[42%] py-0.5 align-top font-bold uppercase">
                         {reportData.student.name}
                       </td>
-                      <td className="w-[18%] py-0.5">Kelas / Fase</td>
-                      <td className="w-[2%] py-0.5">:</td>
-                      <td className="w-[20%] font-bold py-0.5">
-                        {reportData.kelas} / {reportData.fase}
+                      <td className="w-[16%] py-0.5 align-top">Kelas</td>
+                      <td className="w-[2%] py-0.5 align-top">:</td>
+                      <td className="w-[20%] py-0.5 align-top">
+                        {reportData.kelas}
                       </td>
                     </tr>
                     <tr>
-                      <td className="py-0.5">NISN / NIS</td>
-                      <td className="py-0.5">:</td>
-                      <td className="py-0.5">
-                        {reportData.student.nisn} / {reportData.student.nis || '-'}
+                      <td className="py-0.5 align-top">Nomor Induk/NISN</td>
+                      <td className="py-0.5 align-top">:</td>
+                      <td className="py-0.5 align-top">
+                        {formatNisNisn(reportData.student)}
                       </td>
-                      <td className="py-0.5">Semester</td>
-                      <td className="py-0.5">:</td>
-                      <td className="py-0.5">{reportData.semester}</td>
+                      <td className="py-0.5 align-top">Fase</td>
+                      <td className="py-0.5 align-top">:</td>
+                      <td className="py-0.5 align-top">
+                        {reportData.fase ? reportData.fase.replace(/^Fase\s*/i, '').trim() : 'E'}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="py-0.5 align-top">Sekolah</td>
+                      <td className="py-0.5 align-top">:</td>
+                      <td className="py-0.5 align-top">
+                        {reportData.sekolah_nama}
+                      </td>
+                      <td className="py-0.5 align-top">Semester</td>
+                      <td className="py-0.5 align-top">:</td>
+                      <td className="py-0.5 align-top">
+                        {reportData.semester}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="py-0.5 align-top">Alamat</td>
+                      <td className="py-0.5 align-top">:</td>
+                      <td className="py-0.5 align-top leading-snug">
+                        {formatSchoolAddress(reportData)}
+                      </td>
+                      <td className="py-0.5 align-top">Tahun Pelajaran</td>
+                      <td className="py-0.5 align-top">:</td>
+                      <td className="py-0.5 align-top">
+                        {reportData.tahun_ajaran}
+                      </td>
                     </tr>
                   </tbody>
                 </table>
@@ -779,43 +842,49 @@ export const Reports: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Kolom Tanda Tangan 3 Pihak */}
-                <div className="grid grid-cols-3 text-center text-xs pt-4 gap-2">
-                  <div>
-                    <p className="m-0">Mengetahui,</p>
-                    <p className="m-0">Orang Tua / Wali Siswa</p>
-                    <div className="h-16"></div>
-                    <p className="font-bold underline m-0">
-                      ................................................
-                    </p>
-                  </div>
-
-                  <div>
-                    <p className="m-0">&nbsp;</p>
-                    <p className="m-0">Kepala Sekolah</p>
-                    <div className="h-16"></div>
-                    <p className="font-bold underline m-0">
-                      {reportData.kepsek_nama}
-                    </p>
-                    <p className="text-[10px] text-slate-700 m-0">
-                      NIP. {reportData.kepsek_nip}
-                    </p>
-                  </div>
-
-                  <div>
-                    <p className="m-0">
-                      {reportData.kota_sekolah}, {reportData.tanggal_cetak}
-                    </p>
-                    <p className="m-0">Wali Kelas</p>
-                    <div className="h-16"></div>
-                    <p className="font-bold underline m-0">
-                      {reportData.wali_kelas_nama}
-                    </p>
-                    <p className="text-[10px] text-slate-700 m-0">
-                      NIP. {reportData.wali_kelas_nip}
-                    </p>
-                  </div>
-                </div>
+                {/* Kolom Tanda Tangan */}
+                <table className="w-full text-xs mt-6 border-collapse print:mt-4 break-inside-avoid">
+                  <tbody>
+                    <tr>
+                      <td className="w-[45%] text-center align-top">
+                        <p className="m-0">Orang Tua/Wali</p>
+                        <div className="h-16"></div>
+                        <p className="m-0 tracking-widest text-slate-500">
+                          ................................................
+                        </p>
+                      </td>
+                      <td className="w-[10%]"></td>
+                      <td className="w-[45%] text-center align-top">
+                        <p className="m-0">
+                          {reportData.kota_sekolah}, {reportData.tanggal_cetak}
+                        </p>
+                        <p className="m-0">Wali Kelas</p>
+                        <div className="h-16"></div>
+                        <p className="font-bold underline uppercase m-0">
+                          {reportData.wali_kelas_nama}
+                        </p>
+                        <p className="m-0 text-slate-800">
+                          NIP. {formatNip(reportData.wali_kelas_nip)}
+                        </p>
+                      </td>
+                    </tr>
+                    <tr>
+                      <td colSpan={3} className="text-center align-top pt-6">
+                        <div className="inline-block min-w-[240px]">
+                          <p className="m-0">Mengetahui,</p>
+                          <p className="m-0">Kepala Sekolah</p>
+                          <div className="h-16"></div>
+                          <p className="font-bold underline uppercase m-0">
+                            {reportData.kepsek_nama}
+                          </p>
+                          <p className="m-0 text-slate-800">
+                            NIP. {formatNip(reportData.kepsek_nip)}
+                          </p>
+                        </div>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
             </div>
           )}

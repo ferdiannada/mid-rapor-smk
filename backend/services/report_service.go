@@ -314,22 +314,32 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 	waliNIP := "-"
 	if rombel.WaliKelas != nil {
 		waliName = rombel.WaliKelas.Name
-		if rombel.WaliKelas.NipNik != "" {
-			waliNIP = rombel.WaliKelas.NipNik
+		rawNIP := strings.TrimSpace(rombel.WaliKelas.NipNik)
+		// NIP PNS berformat 18 digit. Jangan gunakan NIK (16 digit) sebagai NIP
+		if len(rawNIP) == 18 {
+			waliNIP = rawNIP
+		} else {
+			waliNIP = "-"
 		}
 	}
 
 	kepsekName := "Drs. H. Mulyadi, M.Pd."
-	kepsekNIP := "196805121994031004"
+	kepsekNIP := "-"
 	if hasSchoolProfile && schoolProfile.KepalaSekolahNama != "" {
 		kepsekName = schoolProfile.KepalaSekolahNama
-		if schoolProfile.KepalaSekolahNIP != "" {
-			kepsekNIP = schoolProfile.KepalaSekolahNIP
+		rawKepsekNIP := strings.TrimSpace(schoolProfile.KepalaSekolahNIP)
+		if rawKepsekNIP != "" && rawKepsekNIP != "-" && len(rawKepsekNIP) == 18 {
+			kepsekNIP = rawKepsekNIP
+		} else {
+			kepsekNIP = "-"
 		}
 	} else if kepsek.Name != "" {
 		kepsekName = kepsek.Name
-		if kepsek.NipNik != "" {
-			kepsekNIP = kepsek.NipNik
+		rawKepsekNIP := strings.TrimSpace(kepsek.NipNik)
+		if len(rawKepsekNIP) == 18 {
+			kepsekNIP = rawKepsekNIP
+		} else {
+			kepsekNIP = "-"
 		}
 	}
 
@@ -478,7 +488,7 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
       padding-bottom: 8px;
       margin-bottom: 14px;
     }
-    .header-kop h2 {
+    .header-kop .doc-title-main {
       margin: 0;
       font-size: 13pt;
       font-weight: bold;
@@ -486,18 +496,18 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
       letter-spacing: 0.5px;
       line-height: 1.25;
     }
-    .header-kop h3 {
-      margin: 0;
-      font-size: 10.5pt;
+    .header-kop .doc-title-sub {
+      margin: 1px 0 0 0;
+      font-size: 11pt;
       font-weight: bold;
       text-transform: uppercase;
       letter-spacing: 0.4px;
       line-height: 1.2;
     }
-    .header-kop h1 {
-      margin: 2px 0;
-      font-size: 15pt;
-      font-weight: 900;
+    .header-kop .school-name {
+      margin: 2px 0 0 0;
+      font-size: 12pt;
+      font-weight: bold;
       text-transform: uppercase;
       letter-spacing: 0.5px;
       line-height: 1.2;
@@ -505,24 +515,8 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
     .header-kop p {
       margin: 2px 0 0 0;
       font-size: 9pt;
-      font-style: italic;
+      font-style: normal;
       line-height: 1.25;
-    }
-    .report-title {
-      text-align: center;
-      margin-bottom: 14px;
-    }
-    .report-title h3 {
-      margin: 0;
-      font-size: 12pt;
-      font-weight: bold;
-      text-decoration: underline;
-      text-transform: uppercase;
-    }
-    .report-title p {
-      margin: 2px 0 0 0;
-      font-size: 10pt;
-      font-weight: bold;
     }
     .student-info {
       width: 100%;
@@ -569,7 +563,6 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
     .signatures td {
       text-align: center;
       vertical-align: top;
-      width: 33.33%;
       padding: 0 5px;
     }
     .sig-space {
@@ -583,7 +576,7 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
 </head>
 <body>
 
-  <!-- KOP SURAT -->
+  <!-- KOP SURAT / HEADER LAPORAN -->
   <div class="header-kop">
     <table style="width: 100%; border-collapse: collapse; margin-bottom: 2px;">
       <tr>
@@ -593,17 +586,15 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
         </td>
         {{end}}
         <td style="text-align: center; vertical-align: middle;">
-          {{if .KopBaris1}}<h2>{{.KopBaris1}}</h2>{{end}}
-          {{if .KopBaris2}}<h2>{{.KopBaris2}}</h2>{{end}}
-          {{if .KopBaris3}}<h3>{{.KopBaris3}}</h3>{{end}}
-          <h1>{{.SekolahNama}}</h1>
-          <p>{{.SekolahAlamat}}{{if .SekolahKecamatan}}, Kec. {{.SekolahKecamatan}}{{end}}{{if .SekolahKabupaten}}, {{.SekolahKabupaten}}{{end}}{{if .SekolahKodePos}} {{.SekolahKodePos}}{{end}}</p>
-          <p>
-            {{if .SekolahTelepon}}Telp: {{.SekolahTelepon}} {{end}}
-            {{if .SekolahEmail}}• Email: {{.SekolahEmail}} {{end}}
-            {{if .SekolahWebsite}}• Web: {{.SekolahWebsite}} {{end}}
-            • NPSN: {{.SekolahNPSN}}{{if .SekolahNSS}} • NSS: {{.SekolahNSS}}{{end}}
-          </p>
+          {{if .KopBaris1}}<div style="font-size: 11pt; font-weight: bold; text-transform: uppercase;">{{.KopBaris1}}</div>{{end}}
+          {{if .KopBaris2}}<div style="font-size: 11pt; font-weight: bold; text-transform: uppercase;">{{.KopBaris2}}</div>{{end}}
+          {{if .KopBaris3}}<div style="font-size: 10pt; font-weight: bold; text-transform: uppercase;">{{.KopBaris3}}</div>{{end}}
+          <div class="doc-title-main">LAPORAN HASIL BELAJAR PESERTA DIDIK</div>
+          <div class="doc-title-sub">KURIKULUM MERDEKA</div>
+          <div class="school-name">{{.SekolahNama}}</div>
+          <p>{{cleanAddress .SekolahAlamat .SekolahKecamatan .SekolahKabupaten .SekolahProvinsi .SekolahKodePos}}</p>
+          {{$kontak := formatKontakKop .SekolahTelepon .SekolahEmail .SekolahWebsite .SekolahNPSN .SekolahNSS}}
+          {{if $kontak}}<p>{{$kontak}}</p>{{end}}
         </td>
         {{if .LogoKanan}}
         <td style="width: 80px; text-align: center; vertical-align: middle; padding-left: 12px;">
@@ -616,29 +607,39 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
     </table>
   </div>
 
-  <!-- JUDUL LAPORAN -->
-  <div class="report-title">
-    <h3>{{.JenisRapor}}</h3>
-    <p>KURIKULUM MERDEKA • TAHUN AJARAN {{.TahunAjaran}}</p>
-  </div>
-
   <!-- IDENTITAS SISWA -->
   <table class="student-info">
     <tr>
-      <td style="width: 16%;">Nama Peserta Didik</td>
-      <td style="width: 2%;">:</td>
-      <td style="width: 42%; font-weight: bold;">{{.Student.Name}}</td>
-      <td style="width: 15%;">Kelas / Fase</td>
-      <td style="width: 2%;">:</td>
-      <td style="width: 23%; font-weight: bold;">{{.Kelas}} / {{.Fase}}</td>
+      <td style="width: 18%; vertical-align: top;">Nama Peserta Didik</td>
+      <td style="width: 2%; vertical-align: top;">:</td>
+      <td style="width: 42%; vertical-align: top; font-weight: bold; text-transform: uppercase;">{{.Student.Name}}</td>
+      <td style="width: 16%; vertical-align: top;">Kelas</td>
+      <td style="width: 2%; vertical-align: top;">:</td>
+      <td style="width: 20%; vertical-align: top;">{{.Kelas}}</td>
     </tr>
     <tr>
-      <td>NISN / NIS</td>
-      <td>:</td>
-      <td>{{.Student.Nisn}} / {{if .Student.Nis}}{{.Student.Nis}}{{else}}-{{end}}</td>
-      <td>Semester</td>
-      <td>:</td>
-      <td>{{.Semester}}</td>
+      <td style="vertical-align: top;">Nomor Induk/NISN</td>
+      <td style="vertical-align: top;">:</td>
+      <td style="vertical-align: top;">{{formatNisNisn .Student.Nis .Student.Nisn}}</td>
+      <td style="vertical-align: top;">Fase</td>
+      <td style="vertical-align: top;">:</td>
+      <td style="vertical-align: top;">{{cleanFase .Fase}}</td>
+    </tr>
+    <tr>
+      <td style="vertical-align: top;">Sekolah</td>
+      <td style="vertical-align: top;">:</td>
+      <td style="vertical-align: top;">{{.SekolahNama}}</td>
+      <td style="vertical-align: top;">Semester</td>
+      <td style="vertical-align: top;">:</td>
+      <td style="vertical-align: top;">{{.Semester}}</td>
+    </tr>
+    <tr>
+      <td style="vertical-align: top;">Alamat</td>
+      <td style="vertical-align: top;">:</td>
+      <td style="vertical-align: top; line-height: 1.3;">{{cleanAddress .SekolahAlamat .SekolahKecamatan .SekolahKabupaten .SekolahProvinsi .SekolahKodePos}}</td>
+      <td style="vertical-align: top;">Tahun Pelajaran</td>
+      <td style="vertical-align: top;">:</td>
+      <td style="vertical-align: top;">{{.TahunAjaran}}</td>
     </tr>
   </table>
 
@@ -768,25 +769,27 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
   <!-- TANDA TANGAN -->
   <table class="signatures">
     <tr>
-      <td>
-        Mengetahui,<br>
-        Orang Tua / Wali Siswa
+      <td style="width: 45%; vertical-align: top;">
+        <div>Orang Tua/Wali</div>
         <div class="sig-space"></div>
-        <div class="sig-name">..................................................</div>
+        <div style="letter-spacing: 1px;">................................................</div>
       </td>
-      <td>
-        <br>
-        Kepala Sekolah
-        <div class="sig-space"></div>
-        <div class="sig-name">{{.KepsekNama}}</div>
-        <div>NIP. {{.KepsekNIP}}</div>
-      </td>
-      <td>
-        {{.KotaSekolah}}, {{.TanggalCetak}}<br>
-        Wali Kelas
+      <td style="width: 10%;"></td>
+      <td style="width: 45%; vertical-align: top;">
+        <div>{{.KotaSekolah}}, {{.TanggalCetak}}</div>
+        <div>Wali Kelas</div>
         <div class="sig-space"></div>
         <div class="sig-name">{{.WaliKelasNama}}</div>
-        <div>NIP. {{.WaliKelasNIP}}</div>
+        <div>NIP. {{formatNip .WaliKelasNIP}}</div>
+      </td>
+    </tr>
+    <tr>
+      <td colspan="3" style="vertical-align: top; padding-top: 22px;">
+        <div>Mengetahui,</div>
+        <div>Kepala Sekolah</div>
+        <div class="sig-space"></div>
+        <div class="sig-name">{{.KepsekNama}}</div>
+        <div>NIP. {{formatNip .KepsekNIP}}</div>
       </td>
     </tr>
   </table>
@@ -797,6 +800,71 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
 	tmpl, err := template.New("rapor").Funcs(template.FuncMap{
 		"add":     func(a, b int) int { return a + b },
 		"safeURL": func(u string) template.URL { return template.URL(u) },
+		"cleanFase": func(f string) string {
+			return strings.TrimSpace(strings.TrimPrefix(f, "Fase"))
+		},
+		"formatNisNisn": func(nis, nisn string) string {
+			nis = strings.TrimSpace(nis)
+			nisn = strings.TrimSpace(nisn)
+			hasNis := nis != "" && nis != "-"
+			hasNisn := nisn != "" && nisn != "-"
+			if hasNis && hasNisn {
+				return nis + " / " + nisn
+			}
+			if hasNis {
+				return nis
+			}
+			if hasNisn {
+				return nisn
+			}
+			return "-"
+		},
+		"cleanAddress": func(addr, kec, kab, prov, pos string) string {
+			clean := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(addr), ", Indonesia"))
+			if clean == "" {
+				return "-"
+			}
+			lower := strings.ToLower(clean)
+			if kec != "" && !strings.Contains(lower, strings.ToLower(kec)) {
+				clean += ", Kec. " + kec
+			}
+			if kab != "" && !strings.Contains(lower, strings.ToLower(kab)) {
+				clean += ", " + kab
+			}
+			if prov != "" && !strings.Contains(lower, strings.ToLower(prov)) {
+				clean += ", " + prov
+			}
+			if pos != "" && !strings.Contains(clean, pos) {
+				clean += " " + pos
+			}
+			return clean
+		},
+		"formatKontakKop": func(telp, email, web, npsn, nss string) string {
+			parts := make([]string, 0, 5)
+			if telp = strings.TrimSpace(telp); telp != "" {
+				parts = append(parts, "Telp: "+telp)
+			}
+			if email = strings.TrimSpace(email); email != "" {
+				parts = append(parts, "Email: "+email)
+			}
+			if web = strings.TrimSpace(web); web != "" {
+				parts = append(parts, "Web: "+web)
+			}
+			if npsn = strings.TrimSpace(npsn); npsn != "" {
+				parts = append(parts, "NPSN: "+npsn)
+			}
+			if nss = strings.TrimSpace(nss); nss != "" {
+				parts = append(parts, "NSS: "+nss)
+			}
+			return strings.Join(parts, " • ")
+		},
+		"formatNip": func(nip string) string {
+			nip = strings.TrimSpace(nip)
+			if nip == "" || nip == "-" || len(nip) == 16 {
+				return "-"
+			}
+			return nip
+		},
 	}).Parse(htmlTmpl)
 	if err != nil {
 		return "", err
@@ -1003,21 +1071,30 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 	waliNIP := "-"
 	if rombel.WaliKelas != nil {
 		waliName = rombel.WaliKelas.Name
-		if rombel.WaliKelas.NipNik != "" {
-			waliNIP = rombel.WaliKelas.NipNik
+		rawNIP := strings.TrimSpace(rombel.WaliKelas.NipNik)
+		if len(rawNIP) == 18 {
+			waliNIP = rawNIP
+		} else {
+			waliNIP = "-"
 		}
 	}
 	kepsekName := "Drs. H. Mulyadi, M.Pd."
-	kepsekNIP := "196805121994031004"
+	kepsekNIP := "-"
 	if hasSchoolProfile && schoolProfile.KepalaSekolahNama != "" {
 		kepsekName = schoolProfile.KepalaSekolahNama
-		if schoolProfile.KepalaSekolahNIP != "" {
-			kepsekNIP = schoolProfile.KepalaSekolahNIP
+		rawKepsekNIP := strings.TrimSpace(schoolProfile.KepalaSekolahNIP)
+		if rawKepsekNIP != "" && rawKepsekNIP != "-" && len(rawKepsekNIP) == 18 {
+			kepsekNIP = rawKepsekNIP
+		} else {
+			kepsekNIP = "-"
 		}
 	} else if kepsek.Name != "" {
 		kepsekName = kepsek.Name
-		if kepsek.NipNik != "" {
-			kepsekNIP = kepsek.NipNik
+		rawKepsekNIP := strings.TrimSpace(kepsek.NipNik)
+		if len(rawKepsekNIP) == 18 {
+			kepsekNIP = rawKepsekNIP
+		} else {
+			kepsekNIP = "-"
 		}
 	}
 

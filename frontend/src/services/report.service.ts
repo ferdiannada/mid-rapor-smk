@@ -1,4 +1,4 @@
-import { api } from './api';
+import { api, API_BASE } from './api';
 import { StudentReportData, GradeProgressItem } from '../types';
 
 export const reportService = {
@@ -27,7 +27,7 @@ export const reportService = {
     const query = semesterId ? `?semester_id=${semesterId}` : '';
     const token = localStorage.getItem('rapor_token');
 
-    const response = await fetch(`/api/v1/reports/${studentId}/pdf${query}`, {
+    const response = await fetch(`${API_BASE}/reports/${studentId}/pdf${query}`, {
       headers: {
         Authorization: token ? `Bearer ${token}` : '',
       },
@@ -57,7 +57,7 @@ export const reportService = {
     const query = semesterId ? `?semester_id=${semesterId}` : '';
     const token = localStorage.getItem('rapor_token');
 
-    const response = await fetch(`/api/v1/reports/rombel/${rombelId}/zip${query}`, {
+    const response = await fetch(`${API_BASE}/reports/rombel/${rombelId}/zip${query}`, {
       headers: {
         Authorization: token ? `Bearer ${token}` : '',
       },

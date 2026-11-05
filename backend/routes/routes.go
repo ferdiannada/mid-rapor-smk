@@ -41,6 +41,9 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 			"version": "1.0.0",
 		})
 	})
+	router.HEAD("/api/v1/health", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
 
 	// Ultra-lightweight heartbeat ping for offline/online client detection (zero-body 204)
 	router.GET("/api/v1/ping", func(c *gin.Context) {

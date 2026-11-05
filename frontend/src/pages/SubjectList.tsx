@@ -19,11 +19,12 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { masterService } from '../services/master.service';
-import { Subject, LearningObjective } from '../types';
+import { Subject, LearningObjective, SubjectGroupSummary } from '../types';
 import { M3Button, M3Card, M3Chip, M3TextField, M3Dialog } from '../components/m3';
 
 export const SubjectList: React.FC = () => {
   const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [subjectGroups, setSubjectGroups] = useState<SubjectGroupSummary[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   // Search & Filter
@@ -35,6 +36,27 @@ export const SubjectList: React.FC = () => {
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+
+  // Fallback kelompok jika master data kelompok belum tersimpan
+  const defaultFallbackGroups = useMemo(
+    () => [
+      { kode: 'A', nama: 'Kelompok A (Muatan Umum)' },
+      { kode: 'B', nama: 'Kelompok B (Kejuruan / Produktif)' },
+      { kode: 'C', nama: 'Kelompok C (Konsentrasi Keahlian)' },
+      { kode: 'Muatan Lokal', nama: 'Muatan Lokal (Mulok)' },
+    ],
+    []
+  );
+
+  const availableGroups = useMemo(() => {
+    if (subjectGroups.length > 0) {
+      return subjectGroups.map((g) => ({
+        kode: g.kode,
+        nama: g.nama,
+      }));
+    }
+    return defaultFallbackGroups;
+  }, [subjectGroups, defaultFallbackGroups]);
 
   // Subject CRUD Dialog States
   const [isAddSubjectOpen, setIsAddSubjectOpen] = useState(false);
@@ -65,8 +87,22 @@ export const SubjectList: React.FC = () => {
   const loadSubjects = useCallback(async () => {
     setIsLoading(true);
     try {
-      const res = await masterService.getSubjects();
-      setSubjects(res.subjects || []);
+      const [subjectsRes, groupsRes] = await Promise.allSettled([
+        masterService.getSubjects(),
+        masterService.getSubjectGroupsSummary(),
+      ]);
+
+      if (subjectsRes.status === 'fulfilled') {
+        setSubjects(subjectsRes.value.subjects || []);
+      } else {
+        throw subjectsRes.reason;
+      }
+
+      if (groupsRes.status === 'fulfilled') {
+        const loadedGroups = groupsRes.value.groups || [];
+        loadedGroups.sort((a, b) => (a.urutan || 0) - (b.urutan || 0));
+        setSubjectGroups(loadedGroups);
+      }
     } catch (err: any) {
       console.error(err);
       setStatusBanner({
@@ -95,7 +131,11 @@ export const SubjectList: React.FC = () => {
 
   const handleOpenAddSubject = () => {
     setFormSubjectNama('');
-    setFormSubjectKelompok('B');
+    const defaultKelompok =
+      availableGroups.find((g) => g.kode === 'B')?.kode ||
+      availableGroups[0]?.kode ||
+      'B';
+    setFormSubjectKelompok(defaultKelompok);
     setIsAddSubjectOpen(true);
   };
 
@@ -123,7 +163,11 @@ export const SubjectList: React.FC = () => {
   const handleOpenEditSubject = (subject: Subject) => {
     setTargetSubject(subject);
     setFormSubjectNama(subject.nama);
-    setFormSubjectKelompok(subject.kelompok || 'B');
+    const defaultKelompok =
+      availableGroups.find((g) => g.kode === 'B')?.kode ||
+      availableGroups[0]?.kode ||
+      'B';
+    setFormSubjectKelompok(subject.kelompok || defaultKelompok);
     setIsEditSubjectOpen(true);
   };
 
@@ -261,18 +305,64 @@ export const SubjectList: React.FC = () => {
     return subjects.filter((s) => {
       const q = searchQuery.toLowerCase();
       const matchName = !q || s.nama.toLowerCase().includes(q);
-      const matchKelompok = kelompokFilter === 'all' || s.kelompok === kelompokFilter;
+      const matchKelompok =
+        kelompokFilter === 'all' ||
+        (s.kelompok || '').toLowerCase() === kelompokFilter.toLowerCase();
       return matchName && matchKelompok;
     });
   }, [subjects, searchQuery, kelompokFilter]);
 
-  const kelompokOptions = [
-    { value: 'all', label: 'Semua Kelompok' },
-    { value: 'A', label: 'Kelompok A (Umum)' },
-    { value: 'B', label: 'Kelompok B (Kejuruan)' },
-    { value: 'C', label: 'Kelompok C (Konsentrasi)' },
-    { value: 'Muatan Lokal', label: 'Muatan Lokal' },
-  ];
+  const kelompokOptions = useMemo(() => {
+    const defaultAll = [{ value: 'all', label: 'Semua Kelompok' }];
+    const base = availableGroups.map((g) => ({
+      value: g.kode,
+      label: g.nama,
+    }));
+
+    const knownKodes = new Set(base.map((g) => g.value.toLowerCase()));
+    const extraOptions: { value: string; label: string }[] = [];
+    subjects.forEach((s) => {
+      const k = (s.kelompok || '').trim();
+      if (k && !knownKodes.has(k.toLowerCase())) {
+        knownKodes.add(k.toLowerCase());
+        extraOptions.push({
+          value: k,
+          label: `Kelompok ${k}`,
+        });
+      }
+    });
+
+    return [...defaultAll, ...base, ...extraOptions];
+  }, [availableGroups, subjects]);
+
+  const getGroupBadgeInfo = useCallback(
+    (kelompok: string | undefined) => {
+      const k = (kelompok || '').trim();
+      const matched = availableGroups.find(
+        (g) => g.kode.toLowerCase() === k.toLowerCase()
+      );
+
+      const displayName = matched ? matched.nama : `Kelompok ${k || 'B'}`;
+
+      let colorClass =
+        'bg-m3-surface-variant text-m3-on-surface-variant border-m3-outline-variant';
+      const upper = k.toUpperCase();
+      if (upper === 'A') {
+        colorClass = 'bg-blue-50 text-blue-900 border-blue-200';
+      } else if (upper === 'B') {
+        colorClass = 'bg-purple-50 text-purple-900 border-purple-200';
+      } else if (upper === 'C') {
+        colorClass = 'bg-teal-50 text-teal-900 border-teal-200';
+      } else if (upper.includes('MULOK') || upper.includes('MUATAN LOKAL')) {
+        colorClass = 'bg-amber-50 text-amber-900 border-amber-200';
+      } else {
+        colorClass = 'bg-indigo-50 text-indigo-900 border-indigo-200';
+      }
+
+      return { displayName, colorClass };
+    },
+    [availableGroups]
+  );
 
   return (
     <div className="space-y-6">
@@ -423,20 +513,10 @@ export const SubjectList: React.FC = () => {
                 <div className="flex items-start justify-between gap-2 flex-wrap">
                   <span
                     className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
-                      sub.kelompok === 'A'
-                        ? 'bg-blue-50 text-blue-900 border-blue-200'
-                        : sub.kelompok === 'Muatan Lokal'
-                        ? 'bg-amber-50 text-amber-900 border-amber-200'
-                        : 'bg-purple-50 text-purple-900 border-purple-200'
+                      getGroupBadgeInfo(sub.kelompok).colorClass
                     }`}
                   >
-                    Kelompok {sub.kelompok || 'B'} (
-                    {sub.kelompok === 'A'
-                      ? 'Muatan Umum'
-                      : sub.kelompok === 'Muatan Lokal'
-                      ? 'Muatan Lokal'
-                      : 'Kejuruan / Produktif'}
-                    )
+                    {getGroupBadgeInfo(sub.kelompok).displayName}
                   </span>
 
                   <span className="text-[11px] font-bold text-m3-primary bg-m3-primary-container px-2.5 py-0.5 rounded-full shrink-0">
@@ -531,19 +611,34 @@ export const SubjectList: React.FC = () => {
           />
 
           <div>
-            <label className="block text-xs font-bold text-m3-on-surface-variant mb-1.5">
+            <label
+              htmlFor="add-subject-kelompok"
+              className="block text-xs font-bold text-m3-on-surface-variant mb-1.5"
+            >
               Kelompok Mata Pelajaran
             </label>
             <select
+              id="add-subject-kelompok"
               value={formSubjectKelompok}
               onChange={(e) => setFormSubjectKelompok(e.target.value)}
               className="w-full px-3.5 py-2.5 rounded-xl border border-m3-outline bg-m3-surface text-m3-on-surface text-xs sm:text-sm font-semibold focus:outline-none focus:border-m3-primary min-h-[44px]"
             >
-              <option value="A">Kelompok A (Muatan Umum)</option>
-              <option value="B">Kelompok B (Kejuruan / Produktif)</option>
-              <option value="C">Kelompok C (Konsentrasi Keahlian)</option>
-              <option value="Muatan Lokal">Muatan Lokal (Mulok)</option>
+              {availableGroups.map((g) => (
+                <option key={g.kode} value={g.kode}>
+                  {g.nama}
+                </option>
+              ))}
             </select>
+            <div className="mt-1.5 flex items-center justify-between text-[11px] text-m3-on-surface-variant">
+              <span>Sesuai dengan kelompok mata pelajaran yang tersimpan</span>
+              <Link
+                to="/settings/subject-groups"
+                className="text-m3-primary hover:underline font-semibold"
+                onClick={() => setIsAddSubjectOpen(false)}
+              >
+                Atur Kelompok &rarr;
+              </Link>
+            </div>
           </div>
 
           <div className="pt-4 border-t border-m3-outline-variant/30 flex items-center justify-end gap-2">
@@ -572,19 +667,42 @@ export const SubjectList: React.FC = () => {
           />
 
           <div>
-            <label className="block text-xs font-bold text-m3-on-surface-variant mb-1.5">
+            <label
+              htmlFor="edit-subject-kelompok"
+              className="block text-xs font-bold text-m3-on-surface-variant mb-1.5"
+            >
               Kelompok Mata Pelajaran
             </label>
             <select
+              id="edit-subject-kelompok"
               value={formSubjectKelompok}
               onChange={(e) => setFormSubjectKelompok(e.target.value)}
               className="w-full px-3.5 py-2.5 rounded-xl border border-m3-outline bg-m3-surface text-m3-on-surface text-xs sm:text-sm font-semibold focus:outline-none focus:border-m3-primary min-h-[44px]"
             >
-              <option value="A">Kelompok A (Muatan Umum)</option>
-              <option value="B">Kelompok B (Kejuruan / Produktif)</option>
-              <option value="C">Kelompok C (Konsentrasi Keahlian)</option>
-              <option value="Muatan Lokal">Muatan Lokal (Mulok)</option>
+              {availableGroups.map((g) => (
+                <option key={g.kode} value={g.kode}>
+                  {g.nama}
+                </option>
+              ))}
+              {formSubjectKelompok &&
+                !availableGroups.some(
+                  (g) => g.kode.toLowerCase() === formSubjectKelompok.toLowerCase()
+                ) && (
+                  <option value={formSubjectKelompok}>
+                    Kelompok {formSubjectKelompok} (Kustom)
+                  </option>
+                )}
             </select>
+            <div className="mt-1.5 flex items-center justify-between text-[11px] text-m3-on-surface-variant">
+              <span>Sesuai dengan kelompok mata pelajaran yang tersimpan</span>
+              <Link
+                to="/settings/subject-groups"
+                className="text-m3-primary hover:underline font-semibold"
+                onClick={() => setIsEditSubjectOpen(false)}
+              >
+                Atur Kelompok &rarr;
+              </Link>
+            </div>
           </div>
 
           <div className="pt-4 border-t border-m3-outline-variant/30 flex items-center justify-end gap-2">

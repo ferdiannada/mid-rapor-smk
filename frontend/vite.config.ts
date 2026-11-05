@@ -7,7 +7,7 @@ import path from 'path';
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
-  const target = env.VITE_API_TARGET || env.BACKEND_URL || 'http://localhost:8080';
+  const target = env.VITE_API_TARGET || env.BACKEND_URL || 'http://localhost:8085';
 
   return {
     plugins: [
@@ -39,6 +39,9 @@ export default defineConfig(({ mode }) => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api/],
+          clientsClaim: true,
+          skipWaiting: true,
+          cleanupOutdatedCaches: true,
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.(?:googleapis|gstatic)\.com\/.*/i,
@@ -81,6 +84,7 @@ export default defineConfig(({ mode }) => {
     server: {
       port: 5173,
       host: true,
+      allowedHosts: ['rapor.smkalazharsempu.sch.id', '.smkalazharsempu.sch.id', 'localhost'],
       proxy: {
         '/api': {
           target,
@@ -90,8 +94,9 @@ export default defineConfig(({ mode }) => {
       },
     },
     preview: {
-      port: 3000,
+      port: 3006,
       host: true,
+      allowedHosts: ['rapor.smkalazharsempu.sch.id', '.smkalazharsempu.sch.id', 'localhost'],
       proxy: {
         '/api': {
           target,

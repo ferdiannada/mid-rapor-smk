@@ -10,46 +10,74 @@ import { MobileBottomNav } from './components/layout/MobileBottomNav';
 import { InPlaceReauthModal } from './components/common/InPlaceReauthModal';
 import { SyncProgressWidget } from './components/common/SyncProgressWidget';
 
+// Helper untuk menangani chunk load error saat deployment versi baru
+function lazyRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    try {
+      return await factory();
+    } catch (error: any) {
+      const isChunkError =
+        error?.message?.includes('Failed to fetch dynamically imported module') ||
+        error?.message?.includes('Importing a module script failed') ||
+        error?.name === 'ChunkLoadError';
+
+      if (isChunkError) {
+        const retryKey = 'chunk_retry_refresh';
+        const hasRefreshed = sessionStorage.getItem(retryKey);
+        const now = Date.now();
+        if (!hasRefreshed || now - parseInt(hasRefreshed, 10) > 10000) {
+          sessionStorage.setItem(retryKey, now.toString());
+          window.location.reload();
+          return new Promise<{ default: T }>(() => {});
+        }
+      }
+      throw error;
+    }
+  });
+}
+
 // Code Splitting / Lazy Loaded Pages
-const Login = lazy(() => import('./pages/Login').then((m) => ({ default: m.Login })));
-const ForceChangePassword = lazy(() =>
+const Login = lazyRetry(() => import('./pages/Login').then((m) => ({ default: m.Login })));
+const ForceChangePassword = lazyRetry(() =>
   import('./pages/ForceChangePassword').then((m) => ({ default: m.ForceChangePassword }))
 );
-const Dashboard = lazy(() => import('./pages/Dashboard').then((m) => ({ default: m.Dashboard })));
-const DapodikSettings = lazy(() =>
+const Dashboard = lazyRetry(() => import('./pages/Dashboard').then((m) => ({ default: m.Dashboard })));
+const DapodikSettings = lazyRetry(() =>
   import('./pages/DapodikSettings').then((m) => ({ default: m.DapodikSettings }))
 );
-const SchoolSettings = lazy(() =>
+const SchoolSettings = lazyRetry(() =>
   import('./pages/SchoolSettings').then((m) => ({ default: m.SchoolSettings }))
 );
-const SemesterManagement = lazy(() =>
+const SemesterManagement = lazyRetry(() =>
   import('./pages/SemesterManagement').then((m) => ({ default: m.SemesterManagement }))
 );
-const TeacherManagement = lazy(() =>
+const TeacherManagement = lazyRetry(() =>
   import('./pages/TeacherManagement').then((m) => ({ default: m.TeacherManagement }))
 );
-const StudentList = lazy(() =>
+const StudentList = lazyRetry(() =>
   import('./pages/StudentList').then((m) => ({ default: m.StudentList }))
 );
-const SubjectList = lazy(() =>
+const SubjectList = lazyRetry(() =>
   import('./pages/SubjectList').then((m) => ({ default: m.SubjectList }))
 );
-const SubjectGroups = lazy(() =>
+const SubjectGroups = lazyRetry(() =>
   import('./pages/SubjectGroups').then((m) => ({ default: m.SubjectGroups }))
 );
-const GradeInput = lazy(() =>
+const GradeInput = lazyRetry(() =>
   import('./pages/GradeInput').then((m) => ({ default: m.GradeInput }))
 );
-const LearningObjectives = lazy(() =>
+const LearningObjectives = lazyRetry(() =>
   import('./pages/LearningObjectives').then((m) => ({ default: m.LearningObjectives }))
 );
-const GradeRecap = lazy(() =>
+const GradeRecap = lazyRetry(() =>
   import('./pages/GradeRecap').then((m) => ({ default: m.GradeRecap }))
 );
-const Attendance = lazy(() =>
+const Attendance = lazyRetry(() =>
   import('./pages/Attendance').then((m) => ({ default: m.Attendance }))
 );
-const Reports = lazy(() => import('./pages/Reports').then((m) => ({ default: m.Reports })));
+const Reports = lazyRetry(() => import('./pages/Reports').then((m) => ({ default: m.Reports })));
 
 // Protected Layout Frame
 const ProtectedLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {

@@ -127,8 +127,8 @@ func (c *Config) validate() error {
 		if c.JWTSecret == "" || len(c.JWTSecret) < 16 {
 			return fmt.Errorf("JWT_SECRET must be at least 16 characters in production")
 		}
-		if c.DBSSLMode == "disable" {
-			return fmt.Errorf("DB_SSLMODE=disable is not allowed in production")
+		if c.DBSSLMode == "disable" && c.DBHost != "localhost" && c.DBHost != "127.0.0.1" {
+			return fmt.Errorf("DB_SSLMODE=disable is not allowed in production for remote database")
 		}
 		if len(c.AllowedOrigins) == 0 {
 			return fmt.Errorf("ALLOWED_ORIGINS must be set in production")

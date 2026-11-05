@@ -1,3 +1,5 @@
+import { API_BASE } from '../api';
+
 export type ConnectionChangeCallback = (isOnline: boolean) => void;
 
 class ConnectionManager {
@@ -37,19 +39,19 @@ class ConnectionManager {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 3500); // 3.5s timeout
 
-      let response = await fetch('/api/v1/ping', {
+      let response = await fetch(`${API_BASE}/ping`, {
         method: 'GET',
         signal: controller.signal,
         cache: 'no-store',
       });
       clearTimeout(timeoutId);
 
-      // Fallback ke /api/v1/health jika endpoint /api/v1/ping belum tersedia (404)
+      // Fallback ke health endpoint jika endpoint ping belum tersedia (404)
       if (response.status === 404) {
         const fallbackCtrl = new AbortController();
         const fallbackTimeout = setTimeout(() => fallbackCtrl.abort(), 3500);
         try {
-          response = await fetch('/api/v1/health', {
+          response = await fetch(`${API_BASE}/health`, {
             method: 'GET',
             signal: fallbackCtrl.signal,
             cache: 'no-store',

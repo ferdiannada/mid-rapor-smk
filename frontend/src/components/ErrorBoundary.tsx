@@ -22,6 +22,20 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('Uncaught error in component tree:', error, errorInfo);
+
+    const isChunkError =
+      error.message?.includes('Failed to fetch dynamically imported module') ||
+      error.message?.includes('Importing a module script failed');
+
+    if (isChunkError) {
+      const retryKey = 'error_boundary_chunk_reload';
+      const lastRetry = sessionStorage.getItem(retryKey);
+      const now = Date.now();
+      if (!lastRetry || now - parseInt(lastRetry, 10) > 10000) {
+        sessionStorage.setItem(retryKey, now.toString());
+        window.location.reload();
+      }
+    }
   }
 
   private handleReload = () => {
@@ -34,17 +48,25 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public render() {
     if (this.state.hasError) {
+      const isChunkError =
+        this.state.error?.message?.includes('Failed to fetch dynamically imported module') ||
+        this.state.error?.message?.includes('Importing a module script failed');
+
       return (
         <div className="min-h-screen bg-m3-surface flex items-center justify-center p-6 text-center">
           <div className="max-w-md w-full p-8 rounded-3xl bg-m3-surface-container border border-rose-200/50 shadow-xl space-y-4">
             <div className="w-16 h-16 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
-              <AlertTriangle className="w-8 h-8" />
+              {isChunkError ? <RefreshCw className="w-8 h-8" /> : <AlertTriangle className="w-8 h-8" />}
             </div>
 
             <div className="space-y-1">
-              <h2 className="text-lg font-bold text-m3-on-surface">Terjadi Kendala Sistem</h2>
+              <h2 className="text-lg font-bold text-m3-on-surface">
+                {isChunkError ? 'Pembaruan Tersedia' : 'Terjadi Kendala Sistem'}
+              </h2>
               <p className="text-xs text-m3-on-surface-variant leading-relaxed">
-                Aplikasi mengalami kendala yang tidak terduga saat memproses tampilan ini.
+                {isChunkError
+                  ? 'Versi aplikasi telah diperbarui di server. Silakan muat ulang halaman untuk memuat pembaruan terbaru.'
+                  : 'Aplikasi mengalami kendala yang tidak terduga saat memproses tampilan ini.'}
               </p>
             </div>
 
@@ -60,7 +82,7 @@ export class ErrorBoundary extends Component<Props, State> {
                 className="flex items-center gap-2 px-4 py-2 rounded-2xl bg-m3-primary hover:bg-m3-primary/95 text-white font-bold text-xs shadow-xs cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                <span>Muat Ulang Halaman</span>
+                <span>{isChunkError ? 'Perbarui Sekarang' : 'Muat Ulang Halaman'}</span>
               </button>
 
               <button

@@ -6,6 +6,7 @@ import {
   deleteDraft,
 } from './db';
 import { connectionManager } from './connection';
+import { API_BASE } from '../api';
 import type { OutboxItem, OfflineSyncEvent } from './types';
 
 const SYNC_LOCK_NAME = 'rapor_outbox_sync_lock';
@@ -197,9 +198,10 @@ class OutboxSyncWorker {
     }
 
     try {
-      const url = item.endpoint.startsWith('/api/v1')
-        ? item.endpoint
-        : `/api/v1${item.endpoint.startsWith('/') ? item.endpoint : `/${item.endpoint}`}`;
+      const normalizedEndpoint = item.endpoint.startsWith('/') ? item.endpoint : `/${item.endpoint}`;
+      const url = normalizedEndpoint.startsWith('/api/v1')
+        ? `${API_BASE}${normalizedEndpoint.replace('/api/v1', '')}`
+        : `${API_BASE}${normalizedEndpoint}`;
 
       const response = await fetch(url, {
         method: item.method || 'POST',

@@ -32,8 +32,16 @@ func (ctrl *AdminMasterController) CreateSubject(c *gin.Context) {
 	cleanName := strings.TrimSpace(input.Nama)
 	kelompok := strings.TrimSpace(input.Kelompok)
 	if kelompok == "" {
-		kelompok = "B" // Default kejuruan
+		var firstGroup models.SubjectGroup
+		if err := db.Order("urutan ASC, kode ASC").First(&firstGroup).Error; err == nil && firstGroup.Kode != "" {
+			kelompok = firstGroup.Kode
+		} else {
+			kelompok = "B"
+		}
 	}
+
+	var maxUrutan int
+	db.Model(&models.Subject{}).Where("LOWER(kelompok) = LOWER(?)", kelompok).Select("COALESCE(MAX(urutan), 0)").Scan(&maxUrutan)
 
 	// Generate clean ID
 	slug := strings.ToLower(strings.ReplaceAll(cleanName, " ", "-"))
@@ -49,6 +57,7 @@ func (ctrl *AdminMasterController) CreateSubject(c *gin.Context) {
 		ID:               subjectID,
 		Nama:             cleanName,
 		Kelompok:         kelompok,
+		Urutan:           maxUrutan + 1,
 		IsManualOverride: true,
 		CreatedAt:        now,
 		UpdatedAt:        now,

@@ -204,6 +204,128 @@ func GroupGradesByKelompok(grades []ReportSubjectGrade, cachedGroups ...[]models
 	return grouped, flatSorted
 }
 
+// DiscoveredSubject merepresentasikan mata pelajaran yang teridentifikasi untuk suatu rombel
+type DiscoveredSubject struct {
+	Subject  models.Subject
+	GuruNama string
+}
+
+// ShouldIncludeMasterSubject menentukan apakah mata pelajaran master termasuk dalam kurikulum wajib tingkat tersebut
+func ShouldIncludeMasterSubject(s models.Subject, tingkat int) bool {
+	namaLower := strings.ToLower(s.Nama)
+	kel := strings.ToUpper(strings.TrimSpace(s.Kelompok))
+
+	// Kelompok A (Mata Pelajaran Umum - Wajib Nasional Kurikulum Merdeka SMK)
+	if kel == "A" {
+		if strings.Contains(namaLower, "seni budaya") {
+			return tingkat == 10
+		}
+		if strings.Contains(namaLower, "sejarah") {
+			return tingkat == 10
+		}
+		if strings.Contains(namaLower, "jasmani") || strings.Contains(namaLower, "olahraga") {
+			return tingkat <= 11
+		}
+		// Agama, Pancasila, Bahasa Indonesia wajib di semua tingkat (10, 11, 12)
+		return true
+	}
+
+	// Kelompok B (Kejuruan Umum)
+	if kel == "B" {
+		if strings.Contains(namaLower, "matematika") || strings.Contains(namaLower, "inggris") {
+			return true
+		}
+		if strings.Contains(namaLower, "informatika") ||
+			strings.Contains(namaLower, "alam dan sosial") ||
+			strings.Contains(namaLower, "dasar program keahlian") {
+			return tingkat == 10
+		}
+		if strings.Contains(namaLower, "konsentrasi keahlian") ||
+			strings.Contains(namaLower, "produk kreatif") {
+			return tingkat >= 11
+		}
+	}
+
+	// Kelompok D (Muatan Lokal Wajib)
+	// Di Jawa Timur, Bahasa Jawa adalah muatan lokal wajib untuk semua tingkat
+	if kel == "D" {
+		if strings.Contains(namaLower, "jawa") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// DiscoverRombelSubjects menggabungkan penugasan mengajar, nilai yang telah diinput, dan mapel kurikulum nasional wajib
+func (s *ReportService) DiscoverRombelSubjects(db *gorm.DB, rombelID string, tingkat int, semesterID string) ([]DiscoveredSubject, error) {
+	// 1. Ambil Penugasan Mengajar eksisting di rombel ini
+	var assignments []models.TeachingAssignment
+	db.Preload("Subject").Preload("Guru").
+		Where("rombel_id = ?", rombelID).
+		Find(&assignments)
+
+	discoveredMap := make(map[string]DiscoveredSubject)
+	var discoveredList []DiscoveredSubject
+
+	for _, a := range assignments {
+		if a.Subject != nil && a.Subject.ID != "" {
+			if _, exists := discoveredMap[a.Subject.ID]; !exists {
+				guruName := ""
+				if a.Guru != nil {
+					guruName = a.Guru.Name
+				}
+				item := DiscoveredSubject{
+					Subject:  *a.Subject,
+					GuruNama: guruName,
+				}
+				discoveredMap[a.Subject.ID] = item
+				discoveredList = append(discoveredList, item)
+			}
+		}
+	}
+
+	// 2. Ambil mapel dari nilai yang telah diinput untuk rombel dan semester aktif
+	if semesterID != "" {
+		var gradedSubjectIDs []string
+		db.Model(&models.Grade{}).
+			Where("rombel_id = ? AND semester_id = ?", rombelID, semesterID).
+			Distinct("subject_id").
+			Pluck("subject_id", &gradedSubjectIDs)
+
+		for _, sID := range gradedSubjectIDs {
+			if _, exists := discoveredMap[sID]; !exists && sID != "" {
+				var subj models.Subject
+				if err := db.Where("id = ?", sID).First(&subj).Error; err == nil {
+					item := DiscoveredSubject{
+						Subject:  subj,
+						GuruNama: "",
+					}
+					discoveredMap[sID] = item
+					discoveredList = append(discoveredList, item)
+				}
+			}
+		}
+	}
+
+	// 3. Sertakan Mata Pelajaran Kurikulum Wajib Berdasarkan Tingkat
+	var allMasterSubjects []models.Subject
+	if err := db.Order("kelompok, urutan, nama").Find(&allMasterSubjects).Error; err == nil {
+		for _, ms := range allMasterSubjects {
+			if _, exists := discoveredMap[ms.ID]; !exists && ShouldIncludeMasterSubject(ms, tingkat) {
+				item := DiscoveredSubject{
+					Subject:  ms,
+					GuruNama: "",
+				}
+				discoveredMap[ms.ID] = item
+				discoveredList = append(discoveredList, item)
+			}
+		}
+	}
+
+	return discoveredList, nil
+}
+
 // GetStudentReportData gathers all components of a student report
 func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, semesterID string) (*StudentReportData, error) {
 	// 1. Get Semester
@@ -249,53 +371,41 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 		semesterText = "2 (Genap)"
 	}
 
-	// 6. Get all Teaching Assignments in this rombel (to discover subjects)
-	var assignments []models.TeachingAssignment
-	db.Preload("Subject").Preload("Guru").
-		Where("rombel_id = ?", rombel.ID).
-		Find(&assignments)
+	// 6. Discover all subjects for this rombel (Assignments + Grades + Curriculum Mandatory)
+	discoveredSubjects, err := s.DiscoverRombelSubjects(db, rombel.ID, rombel.Tingkat, sem.ID)
+	if err != nil {
+		return nil, err
+	}
 
 	// 7. Get student's grades
 	var grades []models.Grade
 	db.Where("student_id = ? AND semester_id = ?", student.ID, sem.ID).Find(&grades)
-	gradeMap := make(map[string]models.Grade)
+	gradeMap := make(map[string]models.Grade, len(grades))
 	for _, g := range grades {
 		gradeMap[g.SubjectID] = g
 	}
 
 	// Map subjects and grades
-	reportGrades := make([]ReportSubjectGrade, 0)
-	seenSubjects := make(map[string]bool)
-	idx := 1
-
-	for _, a := range assignments {
-		if a.Subject != nil && !seenSubjects[a.Subject.ID] {
-			seenSubjects[a.Subject.ID] = true
-			guruName := ""
-			if a.Guru != nil {
-				guruName = a.Guru.Name
-			}
-
-			item := ReportSubjectGrade{
-				No:          idx,
-				SubjectID:   a.Subject.ID,
-				SubjectNama: a.Subject.Nama,
-				Kelompok:    a.Subject.Kelompok,
-				Urutan:      a.Subject.Urutan,
-				GuruNama:    guruName,
-			}
-
-			if g, exists := gradeMap[a.Subject.ID]; exists {
-				item.NilaiAkhir = g.NilaiAkhir
-				item.DeskripsiCapaian = g.DeskripsiCapaian
-			} else {
-				item.NilaiAkhir = 0
-				item.DeskripsiCapaian = "Belum dilakukan penilaian capaian pembelajaran."
-			}
-
-			reportGrades = append(reportGrades, item)
-			idx++
+	reportGrades := make([]ReportSubjectGrade, 0, len(discoveredSubjects))
+	for idx, ds := range discoveredSubjects {
+		item := ReportSubjectGrade{
+			No:          idx + 1,
+			SubjectID:   ds.Subject.ID,
+			SubjectNama: ds.Subject.Nama,
+			Kelompok:    ds.Subject.Kelompok,
+			Urutan:      ds.Subject.Urutan,
+			GuruNama:    ds.GuruNama,
 		}
+
+		if g, exists := gradeMap[ds.Subject.ID]; exists {
+			item.NilaiAkhir = g.NilaiAkhir
+			item.DeskripsiCapaian = g.DeskripsiCapaian
+		} else {
+			item.NilaiAkhir = 0
+			item.DeskripsiCapaian = "Belum dilakukan penilaian capaian pembelajaran."
+		}
+
+		reportGrades = append(reportGrades, item)
 	}
 
 	// 8. Get Attendance
@@ -1009,11 +1119,11 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 	var kepsek models.User
 	db.Where("role = ?", models.RoleAdmin).First(&kepsek)
 
-	// 7. Get Teaching Assignments for this rombel once
-	var assignments []models.TeachingAssignment
-	db.Preload("Subject").Preload("Guru").
-		Where("rombel_id = ?", rombel.ID).
-		Find(&assignments)
+	// 7. Discover all subjects for this rombel once
+	discoveredSubjects, err := s.DiscoverRombelSubjects(db, rombel.ID, rombel.Tingkat, sem.ID)
+	if err != nil {
+		return "", err
+	}
 
 	// 8. Pre-fetch Subject Groups once (eliminates N+1 DB queries per student)
 	var preloadedSubjectGroups []models.SubjectGroup
@@ -1199,34 +1309,24 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 			}
 
 			gradeMap := studentGradesMap[st.ID]
-			reportGrades := make([]ReportSubjectGrade, 0)
-			seenSubjects := make(map[string]bool)
-			itemIdx := 1
-			for _, a := range assignments {
-				if a.Subject != nil && !seenSubjects[a.Subject.ID] {
-					seenSubjects[a.Subject.ID] = true
-					guruName := ""
-					if a.Guru != nil {
-						guruName = a.Guru.Name
-					}
-					item := ReportSubjectGrade{
-						No:          itemIdx,
-						SubjectID:   a.Subject.ID,
-						SubjectNama: a.Subject.Nama,
-						Kelompok:    a.Subject.Kelompok,
-						Urutan:      a.Subject.Urutan,
-						GuruNama:    guruName,
-					}
-					if g, exists := gradeMap[a.Subject.ID]; exists {
-						item.NilaiAkhir = g.NilaiAkhir
-						item.DeskripsiCapaian = g.DeskripsiCapaian
-					} else {
-						item.NilaiAkhir = 0
-						item.DeskripsiCapaian = "Belum dilakukan penilaian capaian pembelajaran."
-					}
-					reportGrades = append(reportGrades, item)
-					itemIdx++
+			reportGrades := make([]ReportSubjectGrade, 0, len(discoveredSubjects))
+			for itemIdx, ds := range discoveredSubjects {
+				item := ReportSubjectGrade{
+					No:          itemIdx + 1,
+					SubjectID:   ds.Subject.ID,
+					SubjectNama: ds.Subject.Nama,
+					Kelompok:    ds.Subject.Kelompok,
+					Urutan:      ds.Subject.Urutan,
+					GuruNama:    ds.GuruNama,
 				}
+				if g, exists := gradeMap[ds.Subject.ID]; exists {
+					item.NilaiAkhir = g.NilaiAkhir
+					item.DeskripsiCapaian = g.DeskripsiCapaian
+				} else {
+					item.NilaiAkhir = 0
+					item.DeskripsiCapaian = "Belum dilakukan penilaian capaian pembelajaran."
+				}
+				reportGrades = append(reportGrades, item)
 			}
 
 			att := attendanceMap[st.ID]
@@ -1352,8 +1452,10 @@ func (s *ReportService) GetGradeProgress(db *gorm.DB, semesterID string) ([]Grad
 		return nil, err
 	}
 
-	var assignments []models.TeachingAssignment
-	if err := db.Preload("Subject").Preload("Rombel").Preload("Guru").Find(&assignments).Error; err != nil {
+	// 1. Ambil seluruh rombel utama (bukan ekskul)
+	var rombels []models.Rombel
+	if err := db.Where("name NOT LIKE '%Club%' AND name NOT LIKE '%Voli%' AND name NOT LIKE '%Futsal%' AND name NOT LIKE '%Hadrah%' AND name NOT LIKE '%Badminton%' AND name NOT LIKE '%Multimedia%' AND name NOT LIKE '%Pramuka%'").
+		Order("tingkat ASC, name ASC").Find(&rombels).Error; err != nil {
 		return nil, err
 	}
 
@@ -1394,36 +1496,43 @@ func (s *ReportService) GetGradeProgress(db *gorm.DB, semesterID string) ([]Grad
 
 	progressList := make([]GradeProgressItem, 0)
 
-	for _, a := range assignments {
-		if a.Subject == nil || a.Rombel == nil {
+	for _, r := range rombels {
+		totalStudents := totalStudentsMap[r.ID]
+		if totalStudents == 0 {
 			continue
 		}
 
-		totalStudents := totalStudentsMap[a.RombelID]
-		gradedStudents := gradedMap[fmt.Sprintf("%s_%s", a.RombelID, a.SubjectID)]
-
-		percentage := float64(0)
-		if totalStudents > 0 {
-			percentage = float64(gradedStudents) / float64(totalStudents) * 100
-			percentage = float64(int(percentage*10)) / 10
+		discoveredSubjects, err := s.DiscoverRombelSubjects(db, r.ID, r.Tingkat, sem.ID)
+		if err != nil {
+			continue
 		}
 
-		guruName := "-"
-		if a.Guru != nil {
-			guruName = a.Guru.Name
-		}
+		for _, ds := range discoveredSubjects {
+			gradedStudents := gradedMap[fmt.Sprintf("%s_%s", r.ID, ds.Subject.ID)]
 
-		progressList = append(progressList, GradeProgressItem{
-			RombelID:       a.RombelID,
-			RombelName:     a.Rombel.Name,
-			SubjectID:      a.SubjectID,
-			SubjectName:    a.Subject.Nama,
-			GuruName:       guruName,
-			TotalStudents:  int(totalStudents),
-			GradedStudents: int(gradedStudents),
-			Percentage:     percentage,
-			IsComplete:     gradedStudents >= totalStudents && totalStudents > 0,
-		})
+			percentage := float64(0)
+			if totalStudents > 0 {
+				percentage = float64(gradedStudents) / float64(totalStudents) * 100
+				percentage = float64(int(percentage*10)) / 10
+			}
+
+			guruName := "-"
+			if ds.GuruNama != "" {
+				guruName = ds.GuruNama
+			}
+
+			progressList = append(progressList, GradeProgressItem{
+				RombelID:       r.ID,
+				RombelName:     r.Name,
+				SubjectID:      ds.Subject.ID,
+				SubjectName:    ds.Subject.Nama,
+				GuruName:       guruName,
+				TotalStudents:  int(totalStudents),
+				GradedStudents: int(gradedStudents),
+				Percentage:     percentage,
+				IsComplete:     gradedStudents >= totalStudents && totalStudents > 0,
+			})
+		}
 	}
 
 	return progressList, nil

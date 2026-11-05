@@ -71,30 +71,25 @@ func (s *RecapService) CalculateRombelRecap(db *gorm.DB, rombelID string, sem *m
 		return nil, err
 	}
 
-	// 3. Ambil Penugasan Mengajar di Rombel untuk mendeteksi mata pelajaran yang diajarkan
-	var assignments []models.TeachingAssignment
-	db.Preload("Subject").Preload("Guru").
-		Where("rombel_id = ?", rombelID).
-		Find(&assignments)
+	// 3. Ambil seluruh mata pelajaran rombel (Penugasan Mengajar + Nilai Terinput + Kurikulum Wajib)
+	reportSvc := NewReportService()
+	discoveredSubjects, err := reportSvc.DiscoverRombelSubjects(db, rombel.ID, rombel.Tingkat, sem.ID)
+	if err != nil {
+		return nil, err
+	}
 
-	subjectMap := make(map[string]SubjectRecapItem)
+	subjectMap := make(map[string]SubjectRecapItem, len(discoveredSubjects))
 	var subjectOrder []string
-	for _, a := range assignments {
-		if a.Subject != nil {
-			if _, exists := subjectMap[a.Subject.ID]; !exists {
-				guruName := ""
-				if a.Guru != nil {
-					guruName = a.Guru.Name
-				}
-				subjectMap[a.Subject.ID] = SubjectRecapItem{
-					ID:       a.Subject.ID,
-					Nama:     a.Subject.Nama,
-					Kelompok: a.Subject.Kelompok,
-					Urutan:   a.Subject.Urutan,
-					GuruName: guruName,
-				}
-				subjectOrder = append(subjectOrder, a.Subject.ID)
+	for _, ds := range discoveredSubjects {
+		if _, exists := subjectMap[ds.Subject.ID]; !exists {
+			subjectMap[ds.Subject.ID] = SubjectRecapItem{
+				ID:       ds.Subject.ID,
+				Nama:     ds.Subject.Nama,
+				Kelompok: ds.Subject.Kelompok,
+				Urutan:   ds.Subject.Urutan,
+				GuruName: ds.GuruNama,
 			}
+			subjectOrder = append(subjectOrder, ds.Subject.ID)
 		}
 	}
 

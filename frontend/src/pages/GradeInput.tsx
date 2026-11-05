@@ -279,6 +279,10 @@ export const GradeInput: React.FC = () => {
     return subjects.filter((s) => validSubjectIds.has(s.id));
   }, [isAdmin, assignments, subjects, selectedRombelId]);
 
+  const currentRombel = useMemo(() => {
+    return rombels.find((r) => r.id === selectedRombelId);
+  }, [rombels, selectedRombelId]);
+
   // Handler when user selects a different rombel (class)
   const handleRombelChange = (newRombelId: string) => {
     isUserEditingRef.current = false;
@@ -593,7 +597,10 @@ export const GradeInput: React.FC = () => {
           })),
         }));
 
-        const res = await gradeService.generateAutoDescriptions(selectedSubjectId, payload);
+        const res = await gradeService.generateAutoDescriptions(selectedSubjectId, payload, {
+          rombel_id: selectedRombelId,
+          tingkat: currentRombel?.tingkat,
+        });
 
         const resultMap = new Map<string, { nilai_akhir: number; deskripsi_capaian: string }>();
         res.results.forEach((r) => resultMap.set(r.student_id, r));
@@ -871,7 +878,7 @@ export const GradeInput: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-2.5 flex-wrap">
-          <Link to={selectedSubjectId ? `/learning-objectives?subjectId=${selectedSubjectId}` : '/learning-objectives'}>
+          <Link to={selectedSubjectId ? `/learning-objectives?subjectId=${selectedSubjectId}${currentRombel?.tingkat ? `&tingkat=${currentRombel.tingkat}` : ''}` : '/learning-objectives'}>
             <M3Button
               variant="outlined"
               icon={<Target className="w-4 h-4" />}
@@ -1079,7 +1086,7 @@ export const GradeInput: React.FC = () => {
               </p>
             </div>
           </div>
-          <Link to={`/learning-objectives?subjectId=${selectedSubjectId}`}>
+          <Link to={`/learning-objectives?subjectId=${selectedSubjectId}${currentRombel?.tingkat ? `&tingkat=${currentRombel.tingkat}` : ''}`}>
             <M3Button variant="filled" size="sm" icon={<Target className="w-3.5 h-3.5" />}>
               Input CP & TP Sekarang
             </M3Button>

@@ -15,11 +15,40 @@ import {
   Loader2,
   RefreshCw,
   X,
+  Layers,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
-import { Subject, LearningObjective, TeachingAssignment } from '../types';
+import { LearningObjective, TeachingAssignment, Rombel } from '../types';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
+
+export const resolveTingkat = (tingkat?: number, rombelName?: string): number => {
+  if (tingkat && tingkat >= 10 && tingkat <= 13) return tingkat;
+  if (rombelName) {
+    const trimmed = rombelName.trim().toUpperCase();
+    if (trimmed.startsWith('XII') || trimmed.startsWith('12')) return 12;
+    if (trimmed.startsWith('XI') || trimmed.startsWith('11')) return 11;
+    if (trimmed.startsWith('X') || trimmed.startsWith('10')) return 10;
+  }
+  return 10;
+};
+
+export const getFaseFromTingkat = (tingkat: number): string => {
+  if (tingkat === 10) return 'Fase E';
+  if (tingkat >= 11) return 'Fase F';
+  return 'Fase E';
+};
+
+export interface SubjectLevelItem {
+  key: string; // `${subjectId}_${tingkat}`
+  subjectId: string;
+  subjectNama: string;
+  kelompok: string;
+  tingkat: number;
+  fase: string;
+  rombelNames: string[];
+  rombelIds: string[];
+}
 
 export const LearningObjectives: React.FC = () => {
   const { user } = useAuth();
@@ -28,8 +57,10 @@ export const LearningObjectives: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
 
   // State
-  const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [items, setItems] = useState<SubjectLevelItem[]>([]);
+  const [selectedKey, setSelectedKey] = useState<string>('');
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>('');
+  const [selectedTingkat, setSelectedTingkat] = useState<number>(10);
   const [tps, setTps] = useState<LearningObjective[]>([]);
   const [loadingSubjects, setLoadingSubjects] = useState<boolean>(true);
   const [loadingTps, setLoadingTps] = useState<boolean>(false);
@@ -60,40 +91,161 @@ export const LearningObjectives: React.FC = () => {
     }, 5000);
   };
 
-  const initSelectedSubject = useCallback((list: Subject[]) => {
-    const querySubId = searchParams.get('subjectId');
-    if (querySubId && list.some((s) => s.id === querySubId)) {
-      setSelectedSubjectId(querySubId);
-    } else if (list.length > 0) {
-      setSelectedSubjectId(list[0].id);
-      setSearchParams({ subjectId: list[0].id }, { replace: true });
+  const initSelectedItem = useCallback((list: SubjectLevelItem[]) => {
+    if (list.length === 0) {
+      setSelectedKey('');
+      setSelectedSubjectId('');
+      setSelectedTingkat(10);
+      return;
     }
+
+    const querySubId = searchParams.get('subjectId');
+    const queryTingkat = searchParams.get('tingkat') ? Number(searchParams.get('tingkat')) : undefined;
+
+    let target: SubjectLevelItem | undefined;
+    if (querySubId && queryTingkat) {
+      target = list.find((it) => it.subjectId === querySubId && it.tingkat === queryTingkat);
+    }
+    if (!target && querySubId) {
+      target = list.find((it) => it.subjectId === querySubId);
+    }
+    if (!target) {
+      target = list[0];
+    }
+
+    setSelectedKey(target.key);
+    setSelectedSubjectId(target.subjectId);
+    setSelectedTingkat(target.tingkat);
+    setSearchParams({ subjectId: target.subjectId, tingkat: String(target.tingkat) }, { replace: true });
   }, [searchParams, setSearchParams]);
 
-  // 1. Fetch available subjects for the current user
+  // 1. Fetch available subjects partitioned by class level (Tingkat)
   useEffect(() => {
     const fetchSubjects = async () => {
       try {
         setLoadingSubjects(true);
         if (isAdmin) {
-          const res = await masterService.getSubjects();
-          const list = res.subjects || [];
-          setSubjects(list);
-          initSelectedSubject(list);
+          const [subRes, assignRes, rombelRes] = await Promise.all([
+            masterService.getSubjects(),
+            masterService.getTeachingAssignments().catch(() => ({ assignments: [] as TeachingAssignment[] })),
+            masterService.getRombels().catch(() => ({ rombels: [] as Rombel[] })),
+          ]);
+
+          const subjectsList = subRes.subjects || [];
+          const assignments: TeachingAssignment[] = assignRes.assignments || [];
+          const rombels: Rombel[] = rombelRes.rombels || [];
+
+          // Available school grade levels
+          const schoolTingkats = Array.from(
+            new Set(rombels.map((r) => resolveTingkat(r.tingkat, r.name)))
+          ).sort((a, b) => a - b);
+          if (schoolTingkats.length === 0) schoolTingkats.push(10, 11, 12);
+
+          const itemMap = new Map<string, SubjectLevelItem>();
+
+          // First populate from existing teaching assignments
+          assignments.forEach((a) => {
+            if (!a.subject) return;
+            const tingkat = resolveTingkat(a.rombel?.tingkat, a.rombel?.name);
+            const key = `${a.subject.id}_${tingkat}`;
+            const rombelName = a.rombel?.name || '';
+            const rombelId = a.rombel?.id || '';
+
+            if (!itemMap.has(key)) {
+              itemMap.set(key, {
+                key,
+                subjectId: a.subject.id,
+                subjectNama: a.subject.nama,
+                kelompok: a.subject.kelompok || 'B',
+                tingkat,
+                fase: getFaseFromTingkat(tingkat),
+                rombelNames: rombelName ? [rombelName] : [],
+                rombelIds: rombelId ? [rombelId] : [],
+              });
+            } else {
+              const cur = itemMap.get(key)!;
+              if (rombelName && !cur.rombelNames.includes(rombelName)) {
+                cur.rombelNames.push(rombelName);
+              }
+              if (rombelId && !cur.rombelIds.includes(rombelId)) {
+                cur.rombelIds.push(rombelId);
+              }
+            }
+          });
+
+          // Also ensure subjects without assignments appear for active levels
+          subjectsList.forEach((sub) => {
+            const hasAny = schoolTingkats.some((t) => itemMap.has(`${sub.id}_${t}`));
+            if (!hasAny) {
+              schoolTingkats.forEach((t) => {
+                const key = `${sub.id}_${t}`;
+                if (!itemMap.has(key)) {
+                  itemMap.set(key, {
+                    key,
+                    subjectId: sub.id,
+                    subjectNama: sub.nama,
+                    kelompok: sub.kelompok || 'B',
+                    tingkat: t,
+                    fase: getFaseFromTingkat(t),
+                    rombelNames: [],
+                    rombelIds: [],
+                  });
+                }
+              });
+            }
+          });
+
+          const list = Array.from(itemMap.values()).sort((a, b) => {
+            const cmp = a.subjectNama.localeCompare(b.subjectNama);
+            return cmp !== 0 ? cmp : a.tingkat - b.tingkat;
+          });
+          list.forEach((it) => it.rombelNames.sort());
+
+          setItems(list);
+          initSelectedItem(list);
         } else {
           const assignRes = await masterService.getMyTeachingAssignments();
           const assignments: TeachingAssignment[] = assignRes.assignments || [];
 
-          // Deduplicate subjects taught by this teacher
-          const subjectMap = new Map<string, Subject>();
+          // Group by (subject_id, tingkat) so each grade level has separate TPs
+          const itemMap = new Map<string, SubjectLevelItem>();
           assignments.forEach((a) => {
-            if (a.subject) {
-              subjectMap.set(a.subject.id, a.subject);
+            if (!a.subject) return;
+            const tingkat = resolveTingkat(a.rombel?.tingkat, a.rombel?.name);
+            const key = `${a.subject.id}_${tingkat}`;
+            const rombelName = a.rombel?.name || '';
+            const rombelId = a.rombel?.id || '';
+
+            if (!itemMap.has(key)) {
+              itemMap.set(key, {
+                key,
+                subjectId: a.subject.id,
+                subjectNama: a.subject.nama,
+                kelompok: a.subject.kelompok || 'B',
+                tingkat,
+                fase: getFaseFromTingkat(tingkat),
+                rombelNames: rombelName ? [rombelName] : [],
+                rombelIds: rombelId ? [rombelId] : [],
+              });
+            } else {
+              const cur = itemMap.get(key)!;
+              if (rombelName && !cur.rombelNames.includes(rombelName)) {
+                cur.rombelNames.push(rombelName);
+              }
+              if (rombelId && !cur.rombelIds.includes(rombelId)) {
+                cur.rombelIds.push(rombelId);
+              }
             }
           });
-          const list = Array.from(subjectMap.values());
-          setSubjects(list);
-          initSelectedSubject(list);
+
+          const list = Array.from(itemMap.values()).sort((a, b) => {
+            const cmp = a.subjectNama.localeCompare(b.subjectNama);
+            return cmp !== 0 ? cmp : a.tingkat - b.tingkat;
+          });
+          list.forEach((it) => it.rombelNames.sort());
+
+          setItems(list);
+          initSelectedItem(list);
         }
       } catch (err: any) {
         showBanner('error', err.message || 'Gagal memuat mata pelajaran');
@@ -103,17 +255,17 @@ export const LearningObjectives: React.FC = () => {
     };
 
     fetchSubjects();
-  }, [isAdmin, initSelectedSubject]);
+  }, [isAdmin, initSelectedItem]);
 
-  // 2. Load TPs when selected subject changes
-  const loadTps = useCallback(async (subjectId: string) => {
+  // 2. Load TPs when selected subject & tingkat change
+  const loadTps = useCallback(async (subjectId: string, tingkat: number) => {
     if (!subjectId) {
       setTps([]);
       return;
     }
     try {
       setLoadingTps(true);
-      const res = await masterService.getLearningObjectives(subjectId);
+      const res = await masterService.getLearningObjectives(subjectId, undefined, tingkat);
       setTps(res.learning_objectives || []);
     } catch (err: any) {
       showBanner('error', err.message || 'Gagal memuat Tujuan Pembelajaran');
@@ -124,31 +276,42 @@ export const LearningObjectives: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (selectedSubjectId) {
-      loadTps(selectedSubjectId);
+    if (selectedSubjectId && selectedTingkat) {
+      loadTps(selectedSubjectId, selectedTingkat);
+    } else {
+      setTps([]);
     }
-  }, [selectedSubjectId, loadTps]);
+  }, [selectedSubjectId, selectedTingkat, loadTps]);
 
-  const handleSubjectChange = (subjectId: string) => {
-    setSelectedSubjectId(subjectId);
-    setSearchParams({ subjectId }, { replace: true });
+  const handleSelectItem = (item: SubjectLevelItem) => {
+    setSelectedKey(item.key);
+    setSelectedSubjectId(item.subjectId);
+    setSelectedTingkat(item.tingkat);
+    setSearchParams({ subjectId: item.subjectId, tingkat: String(item.tingkat) }, { replace: true });
   };
 
-  const selectedSubject = useMemo(() => {
-    return subjects.find((s) => s.id === selectedSubjectId) || null;
-  }, [subjects, selectedSubjectId]);
+  const selectedItem = useMemo(() => {
+    return items.find((i) => i.key === selectedKey) || null;
+  }, [items, selectedKey]);
 
-  const filteredSubjects = useMemo(() => {
-    if (!searchSubject.trim()) return subjects;
+  const filteredItems = useMemo(() => {
+    if (!searchSubject.trim()) return items;
     const q = searchSubject.toLowerCase();
-    return subjects.filter((s) => s.nama.toLowerCase().includes(q));
-  }, [subjects, searchSubject]);
+    return items.filter((item) => {
+      const nameMatch = item.subjectNama.toLowerCase().includes(q);
+      const rombelMatch = item.rombelNames.some((r) => r.toLowerCase().includes(q));
+      const tingkatMatch = `kelas ${item.tingkat}`.includes(q) || `${item.tingkat}`.includes(q);
+      const faseMatch = item.fase.toLowerCase().includes(q);
+      const kelompokMatch = `kelompok ${item.kelompok}`.toLowerCase().includes(q);
+      return nameMatch || rombelMatch || tingkatMatch || faseMatch || kelompokMatch;
+    });
+  }, [items, searchSubject]);
 
   // Form Handlers
   const handleOpenAddDialog = () => {
     setEditingTp(null);
     const nextIndex = tps.length + 1;
-    setKodeTp(`TP-${nextIndex}.1`);
+    setKodeTp(`TP-${selectedTingkat}.${nextIndex}`);
     setDeskripsi('');
     setUrutan(nextIndex);
     setIsDialogOpen(true);
@@ -173,6 +336,8 @@ export const LearningObjectives: React.FC = () => {
           kode_tp: kodeTp.trim(),
           deskripsi: deskripsi.trim(),
           urutan: Number(urutan),
+          tingkat: selectedTingkat,
+          fase: selectedItem?.fase || getFaseFromTingkat(selectedTingkat),
         });
         showBanner('success', 'Tujuan Pembelajaran berhasil diperbarui');
       } else {
@@ -180,11 +345,13 @@ export const LearningObjectives: React.FC = () => {
           kode_tp: kodeTp.trim(),
           deskripsi: deskripsi.trim(),
           urutan: Number(urutan),
+          tingkat: selectedTingkat,
+          fase: selectedItem?.fase || getFaseFromTingkat(selectedTingkat),
         });
         showBanner('success', 'Tujuan Pembelajaran baru berhasil ditambahkan');
       }
       setIsDialogOpen(false);
-      await loadTps(selectedSubjectId);
+      await loadTps(selectedSubjectId, selectedTingkat);
     } catch (err: any) {
       showBanner('error', err.response?.data?.message || err.message || 'Gagal menyimpan Tujuan Pembelajaran');
     } finally {
@@ -199,7 +366,7 @@ export const LearningObjectives: React.FC = () => {
       await masterService.deleteLearningObjective(deletingTp.id);
       showBanner('success', 'Tujuan Pembelajaran berhasil dihapus');
       setDeletingTp(null);
-      await loadTps(selectedSubjectId);
+      await loadTps(selectedSubjectId, selectedTingkat);
     } catch (err: any) {
       showBanner('error', err.response?.data?.message || err.message || 'Gagal menghapus Tujuan Pembelajaran');
     } finally {
@@ -221,7 +388,7 @@ export const LearningObjectives: React.FC = () => {
               Tujuan Pembelajaran (CP & TP)
             </h1>
             <p className="text-xs sm:text-sm text-m3-on-primary-container/85 leading-relaxed">
-              Rumuskan Tujuan Pembelajaran (TP) mandiri untuk mata pelajaran yang Anda ampu. Setiap guru mengelola TP tersendiri tanpa memengaruhi guru lain, dan menjadi acuan penilaian formatif/sumatif serta deskripsi capaian rapor.
+              Daftar mata pelajaran dipisahkan per tingkat kelas (Kelas 10 Fase E, Kelas 11 Fase F, Kelas 12 Fase F). Tujuan Pembelajaran berlaku terpadu untuk semua rombel di tingkat kelas yang sama, tanpa perlu duplikasi input.
             </p>
           </div>
 
@@ -266,7 +433,7 @@ export const LearningObjectives: React.FC = () => {
       )}
 
       {/* No Assignment Warning for Teacher */}
-      {!loadingSubjects && subjects.length === 0 && (
+      {!loadingSubjects && items.length === 0 && (
         <div className="p-6 rounded-3xl bg-amber-50/90 border border-amber-200/90 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-2xl bg-amber-100 flex items-center justify-center text-amber-800 shrink-0">
@@ -284,24 +451,24 @@ export const LearningObjectives: React.FC = () => {
         </div>
       )}
 
-      {/* Main Grid: Subject Picker & TP Management */}
+      {/* Main Grid: Subject-Level Picker & TP Management */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Column: Subject Selection Card */}
+        {/* Left Column: Subject & Grade Level Selection Card */}
         <div className="lg:col-span-4 space-y-4">
           <M3Card variant="elevated" className="p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <BookOpen className="w-4 h-4 text-m3-primary" />
-                <h2 className="text-sm font-bold text-m3-on-surface">Pilih Mata Pelajaran</h2>
+                <h2 className="text-sm font-bold text-m3-on-surface">Pilih Mapel & Tingkat</h2>
               </div>
               <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-m3-surface-container text-m3-on-surface-variant">
-                {subjects.length} Mapel
+                {items.length} Mapel
               </span>
             </div>
 
-            {subjects.length > 5 && (
+            {items.length > 4 && (
               <M3TextField
-                placeholder="Cari mata pelajaran..."
+                placeholder="Cari mapel, kelas, atau rombel..."
                 value={searchSubject}
                 onChange={(e) => setSearchSubject(e.target.value)}
                 leadingIcon={<Search className="w-4 h-4" />}
@@ -311,44 +478,63 @@ export const LearningObjectives: React.FC = () => {
             {loadingSubjects ? (
               <div className="py-8 flex flex-col items-center justify-center text-m3-on-surface-variant gap-2">
                 <Loader2 className="w-5 h-5 animate-spin text-m3-primary" />
-                <span className="text-xs">Memuat mapel...</span>
+                <span className="text-xs">Memuat mapel per tingkat...</span>
               </div>
-            ) : filteredSubjects.length === 0 ? (
+            ) : filteredItems.length === 0 ? (
               <p className="text-xs text-m3-on-surface-variant text-center py-6">
                 Tidak ada mata pelajaran ditemukan.
               </p>
             ) : (
-              <div className="space-y-2 max-h-[480px] overflow-y-auto pr-1">
-                {filteredSubjects.map((sub) => {
-                  const isSelected = sub.id === selectedSubjectId;
+              <div className="space-y-2 max-h-[500px] overflow-y-auto pr-1">
+                {filteredItems.map((item) => {
+                  const isSelected = item.key === selectedKey;
                   return (
                     <button
-                      key={sub.id}
+                      key={item.key}
                       type="button"
-                      onClick={() => handleSubjectChange(sub.id)}
-                      className={`w-full text-left p-3.5 rounded-2xl border transition-all cursor-pointer flex flex-col gap-1.5 ${
+                      onClick={() => handleSelectItem(item)}
+                      className={`w-full text-left p-3.5 rounded-2xl border transition-all cursor-pointer flex flex-col gap-2 ${
                         isSelected
                           ? 'bg-m3-secondary-container text-m3-on-secondary-container border-m3-secondary/40 shadow-xs'
                           : 'bg-m3-surface text-m3-on-surface border-m3-outline-variant/30 hover:bg-m3-surface-container hover:border-m3-outline-variant'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <span className="text-xs font-bold leading-snug line-clamp-2">
-                          {sub.nama}
-                        </span>
-                        <span
-                          className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 border ${
-                            isSelected
-                              ? 'bg-m3-surface text-m3-secondary border-m3-secondary/30'
-                              : 'bg-m3-surface-container text-m3-on-surface-variant border-transparent'
-                          }`}
-                        >
-                          Kelompok {sub.kelompok || 'B'}
-                        </span>
+                        <div className="min-w-0 flex-1">
+                          <span className="text-xs font-bold leading-snug line-clamp-2">
+                            {item.subjectNama}
+                          </span>
+                          <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                isSelected
+                                  ? 'bg-m3-surface text-m3-secondary border-m3-secondary/30'
+                                  : 'bg-m3-primary-container text-m3-primary border-m3-primary/20'
+                              }`}
+                            >
+                              Kelas {item.tingkat} • {item.fase}
+                            </span>
+                            <span
+                              className={`text-[10px] font-medium px-2 py-0.5 rounded-md ${
+                                isSelected
+                                  ? 'bg-m3-surface/60 text-m3-on-secondary-container'
+                                  : 'bg-m3-surface-container text-m3-on-surface-variant'
+                              }`}
+                            >
+                              Kelompok {item.kelompok}
+                            </span>
+                          </div>
+                        </div>
                       </div>
-                      <p className="text-[10px] opacity-75 font-mono truncate">
-                        ID: {sub.id}
-                      </p>
+
+                      {item.rombelNames.length > 0 && (
+                        <div className="flex items-center gap-1 text-[11px] opacity-85 overflow-hidden">
+                          <span className="font-medium shrink-0 text-m3-on-surface-variant">Rombel:</span>
+                          <span className="truncate font-semibold text-m3-on-surface">
+                            {item.rombelNames.join(', ')}
+                          </span>
+                        </div>
+                      )}
                     </button>
                   );
                 })}
@@ -377,22 +563,33 @@ export const LearningObjectives: React.FC = () => {
 
         {/* Right Column: Learning Objectives List & Action */}
         <div className="lg:col-span-8 space-y-4">
-          {selectedSubject ? (
+          {selectedItem ? (
             <>
               {/* Active Subject Bar */}
               <M3Card variant="elevated" className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="space-y-1">
+                <div className="space-y-1.5 min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-m3-primary-container text-m3-primary border border-m3-primary/20">
-                      Kelompok {selectedSubject.kelompok || 'B'}
+                      Kelas {selectedItem.tingkat} • {selectedItem.fase}
+                    </span>
+                    <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-m3-surface-container text-m3-on-surface-variant">
+                      Kelompok {selectedItem.kelompok || 'B'}
                     </span>
                     <span className="text-[10px] text-m3-on-surface-variant font-mono">
                       {tps.length} TP Terdaftar
                     </span>
                   </div>
                   <h2 className="text-lg font-bold text-m3-on-surface">
-                    {selectedSubject.nama}
+                    {selectedItem.subjectNama} — Kelas {selectedItem.tingkat}
                   </h2>
+                  {selectedItem.rombelNames.length > 0 && (
+                    <p className="text-xs text-m3-on-surface-variant">
+                      Berlaku untuk rombel:{' '}
+                      <span className="font-semibold text-m3-on-surface">
+                        {selectedItem.rombelNames.join(', ')}
+                      </span>
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2 flex-wrap shrink-0">
@@ -405,7 +602,13 @@ export const LearningObjectives: React.FC = () => {
                     Tambah TP Baru
                   </M3Button>
 
-                  <Link to={`/grades/input?subjectId=${selectedSubject.id}`}>
+                  <Link
+                    to={
+                      selectedItem.rombelIds?.[0]
+                        ? `/grades/input?subjectId=${selectedItem.subjectId}&rombelId=${selectedItem.rombelIds[0]}`
+                        : `/grades/input?subjectId=${selectedItem.subjectId}`
+                    }
+                  >
                     <M3Button
                       variant="tonal"
                       size="sm"
@@ -423,13 +626,13 @@ export const LearningObjectives: React.FC = () => {
                   <div className="flex items-center gap-2">
                     <Target className="w-4 h-4 text-m3-primary" />
                     <h3 className="text-xs font-bold uppercase tracking-wider text-m3-on-surface">
-                      Daftar Tujuan Pembelajaran
+                      Daftar TP Kelas {selectedItem.tingkat} ({selectedItem.fase})
                     </h3>
                   </div>
                   <M3Button
                     variant="text"
                     size="sm"
-                    onClick={() => loadTps(selectedSubject.id)}
+                    onClick={() => loadTps(selectedItem.subjectId, selectedItem.tingkat)}
                     disabled={loadingTps}
                     icon={<RefreshCw className={`w-3.5 h-3.5 ${loadingTps ? 'animate-spin' : ''}`} />}
                   >
@@ -449,10 +652,10 @@ export const LearningObjectives: React.FC = () => {
                     </div>
                     <div>
                       <h4 className="text-sm font-bold text-m3-on-surface">
-                        Belum Ada Tujuan Pembelajaran
+                        Belum Ada Tujuan Pembelajaran untuk Kelas {selectedItem.tingkat}
                       </h4>
                       <p className="text-xs text-m3-on-surface-variant mt-1 max-w-md mx-auto">
-                        Mata pelajaran ini belum memiliki Tujuan Pembelajaran (TP). Tambahkan TP sekarang agar kolom penilaian nilai formatif & sumatif aktif pada menu Input Nilai.
+                        Mata pelajaran ini belum memiliki TP untuk tingkat Kelas {selectedItem.tingkat}. Tambahkan TP sekarang agar kolom asesmen formatif & sumatif aktif untuk semua rombel di tingkat ini ({selectedItem.rombelNames.join(', ') || 'Semua Rombel'}).
                       </p>
                     </div>
                     <div className="pt-2">
@@ -462,7 +665,7 @@ export const LearningObjectives: React.FC = () => {
                         onClick={handleOpenAddDialog}
                         icon={<Plus className="w-4 h-4" />}
                       >
-                        Tambah TP Pertama
+                        Tambah TP Kelas {selectedItem.tingkat}
                       </M3Button>
                     </div>
                   </div>
@@ -477,6 +680,9 @@ export const LearningObjectives: React.FC = () => {
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="font-mono font-bold text-xs px-2.5 py-0.5 rounded-full bg-m3-primary-container text-m3-primary border border-m3-primary/20">
                               {tp.kode_tp}
+                            </span>
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-m3-surface-container-high text-m3-on-surface-variant">
+                              Kelas {tp.tingkat || selectedTingkat} • {tp.fase || selectedItem.fase}
                             </span>
                             <span className="text-[11px] text-m3-on-surface-variant font-medium">
                               Urutan #{tp.urutan || idx + 1}
@@ -521,9 +727,9 @@ export const LearningObjectives: React.FC = () => {
           ) : (
             <M3Card variant="outlined" className="p-12 text-center text-m3-on-surface-variant">
               <BookOpen className="w-10 h-10 mx-auto text-m3-outline mb-2" />
-              <p className="text-sm font-semibold text-m3-on-surface">Pilih Mata Pelajaran</p>
+              <p className="text-sm font-semibold text-m3-on-surface">Pilih Mata Pelajaran & Tingkat</p>
               <p className="text-xs text-m3-on-surface-variant mt-1">
-                Silakan pilih mata pelajaran di sebelah kiri untuk melihat dan mengelola Tujuan Pembelajarannya.
+                Silakan pilih mata pelajaran dan tingkat kelas di sebelah kiri untuk melihat dan mengelola Tujuan Pembelajarannya.
               </p>
             </M3Card>
           )}
@@ -534,15 +740,26 @@ export const LearningObjectives: React.FC = () => {
       <M3Dialog
         isOpen={isDialogOpen}
         onClose={() => setIsDialogOpen(false)}
-        title={editingTp ? 'Edit Tujuan Pembelajaran' : 'Tambah Tujuan Pembelajaran Baru'}
+        title={editingTp ? 'Edit Tujuan Pembelajaran' : `Tambah TP Baru (Kelas ${selectedTingkat})`}
         maxWidth="max-w-lg"
       >
         <form onSubmit={handleSaveTp} className="space-y-4">
-          <div className="p-3.5 rounded-2xl bg-m3-secondary-container/40 border border-m3-secondary/20 text-xs text-m3-on-secondary-container flex items-start gap-2">
+          <div className="p-3.5 rounded-2xl bg-m3-secondary-container/40 border border-m3-secondary/20 text-xs text-m3-on-secondary-container flex items-start gap-2.5">
             <HelpCircle className="w-4 h-4 text-m3-secondary shrink-0 mt-0.5" />
-            <p>
-              Mata pelajaran: <strong>{selectedSubject?.nama}</strong>. Kode TP harus unik dalam satu mata pelajaran.
-            </p>
+            <div className="space-y-0.5">
+              <p>
+                Mata Pelajaran: <strong>{selectedItem?.subjectNama}</strong>
+              </p>
+              <p>
+                Tingkat & Fase: <strong>Kelas {selectedTingkat} ({selectedItem?.fase})</strong>
+                {selectedItem && selectedItem.rombelNames.length > 0 && (
+                  <span className="opacity-80"> — Rombel: {selectedItem.rombelNames.join(', ')}</span>
+                )}
+              </p>
+              <p className="text-[11px] opacity-80 mt-1">
+                TP ini berlaku otomatis untuk seluruh rombel kelas {selectedTingkat} yang Anda ampu pada mata pelajaran ini.
+              </p>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -551,7 +768,7 @@ export const LearningObjectives: React.FC = () => {
               required
               value={kodeTp}
               onChange={(e) => setKodeTp(e.target.value)}
-              placeholder="Contoh: TP-1.1 atau 1.1"
+              placeholder={`Contoh: TP-${selectedTingkat}.1`}
             />
 
             <M3TextField
@@ -600,7 +817,7 @@ export const LearningObjectives: React.FC = () => {
       >
         <div className="space-y-4">
           <p className="text-xs sm:text-sm text-m3-on-surface leading-relaxed">
-            Apakah Anda yakin ingin menghapus Tujuan Pembelajaran <strong>{deletingTp?.kode_tp}</strong>?
+            Apakah Anda yakin ingin menghapus Tujuan Pembelajaran <strong>{deletingTp?.kode_tp}</strong> (Kelas {deletingTp?.tingkat || selectedTingkat})?
           </p>
           <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-start gap-2">
             <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />

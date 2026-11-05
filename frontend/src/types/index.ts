@@ -88,6 +88,8 @@ export interface LearningObjective {
   subject?: Subject;
   guru_id?: string;
   guru?: User;
+  tingkat?: number;
+  fase?: string;
   kode_tp: string;
   deskripsi: string;
   urutan: number;

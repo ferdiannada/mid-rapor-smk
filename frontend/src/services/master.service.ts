@@ -73,24 +73,27 @@ export const masterService = {
   },
 
   // Learning Objectives (TP)
-  async getLearningObjectives(subjectId: string, guruId?: string): Promise<{
+  async getLearningObjectives(subjectId: string, guruId?: string, tingkat?: number): Promise<{
     learning_objectives: LearningObjective[];
     count: number;
   }> {
-    const query = guruId ? `?guru_id=${encodeURIComponent(guruId)}` : '';
+    const params = new URLSearchParams();
+    if (guruId) params.append('guru_id', guruId);
+    if (tingkat && tingkat > 0) params.append('tingkat', String(tingkat));
+    const query = params.toString() ? `?${params.toString()}` : '';
     return api.get(`/subjects/${subjectId}/learning-objectives${query}`);
   },
 
   async createLearningObjective(
     subjectId: string,
-    input: { kode_tp: string; deskripsi: string; urutan?: number; guru_id?: string }
+    input: { kode_tp: string; deskripsi: string; urutan?: number; guru_id?: string; tingkat?: number; fase?: string }
   ): Promise<{ message: string; learning_objective: LearningObjective }> {
     return api.post(`/subjects/${subjectId}/learning-objectives`, input);
   },
 
   async updateLearningObjective(
     id: string,
-    input: { kode_tp?: string; deskripsi?: string; urutan?: number }
+    input: { kode_tp?: string; deskripsi?: string; urutan?: number; tingkat?: number; fase?: string }
   ): Promise<{ message: string; learning_objective: LearningObjective }> {
     return api.put(`/learning-objectives/${id}`, input);
   },

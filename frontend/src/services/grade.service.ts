@@ -30,7 +30,8 @@ export const gradeService = {
       student_id: string;
       nilai_akhir?: number;
       tp_scores: { learning_objective_id: string; nilai: number }[];
-    }[]
+    }[],
+    options?: { rombel_id?: string; tingkat?: number }
   ): Promise<{
     results: {
       student_id: string;
@@ -40,6 +41,8 @@ export const gradeService = {
   }> {
     return api.post('/grades/generate-descriptions', {
       subject_id: subjectId,
+      rombel_id: options?.rombel_id,
+      tingkat: options?.tingkat,
       students,
     });
   },

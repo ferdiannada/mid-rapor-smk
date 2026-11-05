@@ -91,17 +91,30 @@ func (ctrl *GradeController) GetGradesByRombelAndSubject(c *gin.Context) {
 		}
 	}
 
+	var currentRombel models.Rombel
+	db.Where("id = ?", rombelID).First(&currentRombel)
+
 	if assignedGuruID != "" {
-		db.Where("subject_id = ? AND guru_id = ?", subjectID, assignedGuruID).
-			Order("urutan ASC, kode_tp ASC").
-			Find(&tps)
+		query := db.Where("subject_id = ? AND guru_id = ?", subjectID, assignedGuruID)
+		if currentRombel.Tingkat > 0 {
+			query = query.Where("(tingkat = ? OR tingkat = 0 OR tingkat IS NULL)", currentRombel.Tingkat).
+				Order(fmt.Sprintf("(CASE WHEN tingkat = %d THEN 0 ELSE 1 END), urutan ASC, kode_tp ASC", currentRombel.Tingkat))
+		} else {
+			query = query.Order("urutan ASC, kode_tp ASC")
+		}
+		query.Find(&tps)
 	}
 
 	// Fallback to legacy/global TPs if teacher hasn't created their own TPs yet
 	if len(tps) == 0 {
-		db.Where("subject_id = ? AND (guru_id IS NULL OR guru_id = '')", subjectID).
-			Order("urutan ASC, kode_tp ASC").
-			Find(&tps)
+		query := db.Where("subject_id = ? AND (guru_id IS NULL OR guru_id = '')", subjectID)
+		if currentRombel.Tingkat > 0 {
+			query = query.Where("(tingkat = ? OR tingkat = 0 OR tingkat IS NULL)", currentRombel.Tingkat).
+				Order(fmt.Sprintf("(CASE WHEN tingkat = %d THEN 0 ELSE 1 END), urutan ASC, kode_tp ASC", currentRombel.Tingkat))
+		} else {
+			query = query.Order("urutan ASC, kode_tp ASC")
+		}
+		query.Find(&tps)
 	}
 
 	// 4. Get Students in Rombel
@@ -263,13 +276,27 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 		return
 	}
 
-	// Load TPs for description generation scoped to this teacher
+	var currentRombel models.Rombel
+	db.Where("id = ?", input.RombelID).First(&currentRombel)
+
+	// Load TPs for description generation scoped to this teacher and class level
 	var tps []models.LearningObjective
-	if err := db.Where("subject_id = ? AND guru_id = ?", input.SubjectID, assignment.GuruID).
-		Order("urutan ASC, kode_tp ASC").Find(&tps).Error; err != nil || len(tps) == 0 {
-		// Fallback to legacy/global TPs if teacher hasn't created their own TPs yet
-		db.Where("subject_id = ? AND (guru_id IS NULL OR guru_id = '')", input.SubjectID).
-			Order("urutan ASC, kode_tp ASC").Find(&tps)
+	query := db.Where("subject_id = ? AND guru_id = ?", input.SubjectID, assignment.GuruID)
+	if currentRombel.Tingkat > 0 {
+		query = query.Where("(tingkat = ? OR tingkat = 0 OR tingkat IS NULL)", currentRombel.Tingkat).
+			Order(fmt.Sprintf("(CASE WHEN tingkat = %d THEN 0 ELSE 1 END), urutan ASC, kode_tp ASC", currentRombel.Tingkat))
+	} else {
+		query = query.Order("urutan ASC, kode_tp ASC")
+	}
+	if err := query.Find(&tps).Error; err != nil || len(tps) == 0 {
+		fallbackQuery := db.Where("subject_id = ? AND (guru_id IS NULL OR guru_id = '')", input.SubjectID)
+		if currentRombel.Tingkat > 0 {
+			fallbackQuery = fallbackQuery.Where("(tingkat = ? OR tingkat = 0 OR tingkat IS NULL)", currentRombel.Tingkat).
+				Order(fmt.Sprintf("(CASE WHEN tingkat = %d THEN 0 ELSE 1 END), urutan ASC, kode_tp ASC", currentRombel.Tingkat))
+		} else {
+			fallbackQuery = fallbackQuery.Order("urutan ASC, kode_tp ASC")
+		}
+		fallbackQuery.Find(&tps)
 	}
 	tpMap := make(map[string]models.LearningObjective, len(tps))
 	for _, tp := range tps {
@@ -459,6 +486,8 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 type GenerateDescriptionInput struct {
 	SubjectID string              `json:"subject_id" binding:"required"`
 	GuruID    string              `json:"guru_id"`
+	RombelID  string              `json:"rombel_id"`
+	Tingkat   int                 `json:"tingkat"`
 	Students  []InputStudentGrade `json:"students" binding:"required"`
 }
 
@@ -488,14 +517,34 @@ func (ctrl *GradeController) GenerateAutoDescriptions(c *gin.Context) {
 		targetGuruID = input.GuruID
 	}
 
+	currentTingkat := input.Tingkat
+	if currentTingkat == 0 && input.RombelID != "" {
+		var r models.Rombel
+		if err := db.Where("id = ?", input.RombelID).First(&r).Error; err == nil {
+			currentTingkat = r.Tingkat
+		}
+	}
+
 	if targetGuruID != "" {
-		db.Where("subject_id = ? AND guru_id = ?", input.SubjectID, targetGuruID).
-			Order("urutan ASC, kode_tp ASC").Find(&tps)
+		query := db.Where("subject_id = ? AND guru_id = ?", input.SubjectID, targetGuruID)
+		if currentTingkat > 0 {
+			query = query.Where("(tingkat = ? OR tingkat = 0 OR tingkat IS NULL)", currentTingkat).
+				Order(fmt.Sprintf("(CASE WHEN tingkat = %d THEN 0 ELSE 1 END), urutan ASC, kode_tp ASC", currentTingkat))
+		} else {
+			query = query.Order("urutan ASC, kode_tp ASC")
+		}
+		query.Find(&tps)
 	}
 
 	if len(tps) == 0 {
-		db.Where("subject_id = ? AND (guru_id IS NULL OR guru_id = '')", input.SubjectID).
-			Order("urutan ASC, kode_tp ASC").Find(&tps)
+		query := db.Where("subject_id = ? AND (guru_id IS NULL OR guru_id = '')", input.SubjectID)
+		if currentTingkat > 0 {
+			query = query.Where("(tingkat = ? OR tingkat = 0 OR tingkat IS NULL)", currentTingkat).
+				Order(fmt.Sprintf("(CASE WHEN tingkat = %d THEN 0 ELSE 1 END), urutan ASC, kode_tp ASC", currentTingkat))
+		} else {
+			query = query.Order("urutan ASC, kode_tp ASC")
+		}
+		query.Find(&tps)
 	}
 
 	tpMap := make(map[string]models.LearningObjective, len(tps))

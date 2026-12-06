@@ -92,6 +92,56 @@ func NewReportService() *ReportService {
 	return &ReportService{}
 }
 
+// ResolveEffectiveTingkat returns grade level (10, 11, or 12) from rombel.Tingkat,
+// falling back to parsing the rombel name prefix (XII, XI, X) when tingkat is unset.
+func ResolveEffectiveTingkat(tingkat int, rombelName string) int {
+	if tingkat >= 10 && tingkat <= 12 {
+		return tingkat
+	}
+	upper := strings.ToUpper(strings.TrimSpace(rombelName))
+	switch {
+	case strings.HasPrefix(upper, "XII"), strings.HasPrefix(upper, "12"):
+		return 12
+	case strings.HasPrefix(upper, "XI"), strings.HasPrefix(upper, "11"):
+		return 11
+	case strings.HasPrefix(upper, "X"), strings.HasPrefix(upper, "10"):
+		return 10
+	default:
+		return 10
+	}
+}
+
+// FormatSemesterByTingkat formats the report semester string according to the school's configured format:
+//   - "tiered_label" (default): X -> 1 (Ganjil)/2 (Genap), XI -> 3 (Ganjil)/4 (Genap), XII -> 5 (Ganjil)/6 (Genap)
+//   - "tiered_number": X -> 1/2, XI -> 3/4, XII -> 5/6
+//   - "standard_label": all grades -> 1 (Ganjil)/2 (Genap)
+//   - "standard_number": all grades -> 1/2
+func FormatSemesterByTingkat(tingkat int, rombelName string, semester int, format ...string) string {
+	selectedFormat := models.SemesterFormatTieredLabel
+	if len(format) > 0 {
+		selectedFormat = models.NormalizeSemesterFormat(format[0])
+	}
+
+	semOffset := 1
+	label := "Ganjil"
+	if semester == 2 {
+		semOffset = 2
+		label = "Genap"
+	}
+
+	semNum := semOffset
+	if selectedFormat == models.SemesterFormatTieredLabel || selectedFormat == models.SemesterFormatTieredNumber {
+		effectiveTingkat := ResolveEffectiveTingkat(tingkat, rombelName)
+		semNum = (effectiveTingkat-10)*2 + semOffset
+	}
+
+	if selectedFormat == models.SemesterFormatTieredNumber || selectedFormat == models.SemesterFormatStandardNumber {
+		return fmt.Sprintf("%d", semNum)
+	}
+
+	return fmt.Sprintf("%d (%s)", semNum, label)
+}
+
 func FormatKelompokTitle(k string) string {
 	kClean := strings.ToUpper(strings.TrimSpace(k))
 	switch kClean {
@@ -361,15 +411,17 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 	db.Where("role = ?", models.RoleAdmin).First(&kepsek)
 
 	// Determine Fase: Tingkat 10 = Fase E, Tingkat 11-12 = Fase F
+	effectiveTingkat := ResolveEffectiveTingkat(rombel.Tingkat, rombel.Name)
 	fase := "Fase F"
-	if rombel.Tingkat == 10 {
+	if effectiveTingkat == 10 {
 		fase = "Fase E"
 	}
 
-	semesterText := "1 (Ganjil)"
-	if sem.Semester == 2 {
-		semesterText = "2 (Genap)"
+	semesterFormat := ""
+	if hasSchoolProfile {
+		semesterFormat = schoolProfile.SemesterFormat
 	}
+	semesterText := FormatSemesterByTingkat(rombel.Tingkat, rombel.Name, sem.Semester, semesterFormat)
 
 	// 6. Discover all subjects for this rombel (Assignments + Grades + Curriculum Mandatory)
 	discoveredSubjects, err := s.DiscoverRombelSubjects(db, rombel.ID, rombel.Tingkat, sem.ID)
@@ -1165,14 +1217,16 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 	}
 
 	// Common metadata constants
+	effectiveTingkat := ResolveEffectiveTingkat(rombel.Tingkat, rombel.Name)
 	fase := "Fase F"
-	if rombel.Tingkat == 10 {
+	if effectiveTingkat == 10 {
 		fase = "Fase E"
 	}
-	semesterText := "1 (Ganjil)"
-	if sem.Semester == 2 {
-		semesterText = "2 (Genap)"
+	semesterFormat := ""
+	if hasSchoolProfile {
+		semesterFormat = schoolProfile.SemesterFormat
 	}
+	semesterText := FormatSemesterByTingkat(rombel.Tingkat, rombel.Name, sem.Semester, semesterFormat)
 	waliName := "-"
 	waliNIP := "-"
 	if rombel.WaliKelas != nil {

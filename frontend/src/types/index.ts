@@ -19,6 +19,9 @@ export interface User {
   is_initial_password: boolean;
   avatar_url?: string;
   wali_kelas_rombel?: RombelInfo | null;
+  k3_assignments?: K3Assignment[];
+  is_k3?: boolean;
+  is_pkl_pembimbing?: boolean;
   is_manual_override?: boolean;
   is_active?: boolean;
 }
@@ -326,6 +329,12 @@ export interface ReorderSubjectGroupItem {
   urutan: number;
 }
 
+export type SemesterFormat =
+  | 'tiered_label'
+  | 'tiered_number'
+  | 'standard_label'
+  | 'standard_number';
+
 export interface SchoolProfile {
   id: string;
   nama_sekolah: string;
@@ -352,6 +361,7 @@ export interface SchoolProfile {
   titimangsa_tempat?: string;
   tanggal_rapor_pts?: string;
   tanggal_rapor_pas?: string;
+  semester_format?: SemesterFormat;
   created_at?: string;
   updated_at?: string;
   updated_by?: string;
@@ -404,4 +414,153 @@ export interface GradeProgressItem {
   graded_students: number;
   percentage: number;
   is_complete: boolean;
+}
+
+// ==================== Modul PKL & K3 Types ====================
+
+export interface K3Assignment {
+  id: string;
+  guru_id: string;
+  guru?: User;
+  jurusan_kode: string;
+  jurusan_nama: string;
+  created_at?: string;
+}
+
+export interface PklDudika {
+  id: string;
+  nama: string;
+  alamat: string;
+  bidang_usaha: string;
+  nama_pimpinan: string;
+  telepon: string;
+  created_at?: string;
+}
+
+export interface PklGroupMember {
+  id: string;
+  pkl_group_id: string;
+  student_id: string;
+  student?: Student;
+  semester_id: string;
+}
+
+export interface PklGroup {
+  id: string;
+  semester_id: string;
+  jurusan_kode: string;
+  dudika_id: string;
+  dudika?: PklDudika;
+  tutor_dudika_nama: string;
+  tutor_dudika_jabatan: string;
+  pembimbing_id: string;
+  pembimbing?: User;
+  tanggal_mulai: string;
+  tanggal_selesai: string;
+  catatan: string;
+  members?: PklGroupMember[];
+  member_count: number;
+  graded_count: number;
+  created_at?: string;
+}
+
+export interface AvailablePklStudent {
+  id: string;
+  name: string;
+  nis: string;
+  nisn: string;
+  rombel_id: string;
+  rombel_name: string;
+  tingkat: number;
+  jurusan_kode: string;
+  is_placed: boolean;
+  placed_group_id?: string;
+  placed_dudika_nama?: string;
+  placed_pembimbing_nama?: string;
+}
+
+export interface PklLearningObjective {
+  id: string;
+  jurusan_kode: string;
+  elemen: string;
+  kode_tp: string;
+  deskripsi: string;
+  urutan: number;
+}
+
+export interface PklTPScore {
+  pkl_learning_objective_id: string;
+  kode_tp: string;
+  nilai: number;
+}
+
+export interface PklStudentGradeRow {
+  student_id: string;
+  student_name: string;
+  nis: string;
+  nisn: string;
+  rombel_id: string;
+  rombel_name: string;
+  pkl_grade_id?: string;
+  nilai_akhir: number;
+  deskripsi_capaian: string;
+  kokurikuler: string;
+  catatan_pembimbing: string;
+  tp_scores: PklTPScore[];
+}
+
+export interface PembimbingProgressItem {
+  pembimbing_id: string;
+  pembimbing_name: string;
+  group_count: number;
+  total_students: number;
+  graded_students: number;
+}
+
+export interface PklMonitoringResponse {
+  status: string;
+  semester: Semester;
+  summary: {
+    total_students_xii: number;
+    placed_students: number;
+    unplaced_students: number;
+    total_groups: number;
+    graded_students: number;
+  };
+  pembimbing_progress: PembimbingProgressItem[];
+}
+
+export interface PklStudentReportData {
+  sekolah_nama: string;
+  sekolah_npsn: string;
+  sekolah_alamat: string;
+  sekolah_kecamatan?: string;
+  sekolah_kabupaten?: string;
+  sekolah_provinsi?: string;
+  sekolah_kode_pos?: string;
+  tahun_ajaran: string;
+  semester: string;
+  fase: string;
+  kelas: string;
+  student: Student;
+  dudika_nama: string;
+  dudika_alamat: string;
+  tutor_dudika_nama: string;
+  pembimbing_nama: string;
+  tanggal_mulai: string;
+  tanggal_selesai: string;
+  nilai_akhir: number;
+  deskripsi_capaian: string;
+  kokurikuler: string;
+  extracurricular?: ExtracurricularItem[] | null;
+  attendance: AttendanceItem | null;
+  wali_note: WaliNoteItem | null;
+  wali_kelas_nama: string;
+  wali_kelas_nip: string;
+  kepsek_nama: string;
+  kepsek_nip: string;
+  tanggal_cetak: string;
+  kota_sekolah: string;
+  has_pkl_placement: boolean;
+  has_pkl_grade: boolean;
 }

@@ -228,7 +228,10 @@ export const Reports: React.FC = () => {
     if (!studentSearch.trim()) return students;
     const q = studentSearch.toLowerCase();
     return students.filter(
-      (s) => s.name.toLowerCase().includes(q) || s.nisn?.includes(q)
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.nisn?.toLowerCase().includes(q) ||
+        s.nis?.toLowerCase().includes(q)
     );
   }, [students, studentSearch]);
 
@@ -509,7 +512,7 @@ export const Reports: React.FC = () => {
                         {idx + 1}. {st.name}
                       </p>
                       <p className="text-[10px] text-m3-outline font-mono">
-                        NISN: {st.nisn || '-'}
+                        NIS/NISN: {formatNisNisn(st)}
                       </p>
                     </div>
                     <Eye className="w-3.5 h-3.5 shrink-0 opacity-70" />

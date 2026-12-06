@@ -168,6 +168,28 @@ func computeDataHash(fields ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func extractDapodikField(m map[string]interface{}, keys ...string) string {
+	for _, key := range keys {
+		raw, exists := m[key]
+		if !exists || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		case float64:
+			return strings.TrimSpace(strconv.FormatFloat(v, 'f', -1, 64))
+		case int:
+			return strconv.Itoa(v)
+		case int64:
+			return strconv.FormatInt(v, 10)
+		}
+	}
+	return ""
+}
+
 type SyncOptions struct {
 	SyncGtk                  bool `json:"sync_gtk"`
 	SyncRombel               bool `json:"sync_rombel"`
@@ -768,23 +790,21 @@ func (s *DapodikService) syncSiswa(db *gorm.DB, dryRun bool, preserveManual bool
 	now := time.Now()
 
 	for _, p := range pds {
-		pdID, _ := p["peserta_didik_id"].(string)
-		nama, _ := p["nama"].(string)
-		nisn, _ := p["nisn"].(string)
-		nis, _ := p["nis"].(string)
-		rombelID, _ := p["rombongan_belajar_id"].(string)
-		jk, _ := p["jenis_kelamin"].(string)
-		tempatLahir, _ := p["tempat_lahir"].(string)
-		tglLahir, _ := p["tanggal_lahir"].(string)
-		if tglLahir == "" {
-			tglLahir, _ = p["tgl_lahir"].(string)
-		}
+		pdID := extractDapodikField(p, "peserta_didik_id")
+		nama := extractDapodikField(p, "nama")
+		nisn := extractDapodikField(p, "nisn")
+		// Dapodik WebService getPesertaDidik exposes NIS under "nipd" (fallback to "nis"/"nomor_induk")
+		nis := extractDapodikField(p, "nipd", "nis", "nomor_induk")
+		rombelID := extractDapodikField(p, "rombongan_belajar_id")
+		jk := extractDapodikField(p, "jenis_kelamin")
+		tempatLahir := extractDapodikField(p, "tempat_lahir")
+		tglLahir := extractDapodikField(p, "tanggal_lahir", "tgl_lahir")
 
 		if pdID == "" || nama == "" {
 			continue
 		}
 
-		hash := computeDataHash(pdID, nama, nisn, rombelID, jk, tglLahir)
+		hash := computeDataHash(pdID, nama, nisn, nis, rombelID, jk, tglLahir)
 
 		if existing, exists := studentByID[pdID]; exists {
 			if existing.IsManualOverride && preserveManual {
@@ -807,7 +827,12 @@ func (s *DapodikService) syncSiswa(db *gorm.DB, dryRun bool, preserveManual bool
 				existing.RombelID = rombelID
 			}
 			if existing.Nisn != nisn {
+				changes = append(changes, fmt.Sprintf("NISN '%s' -> '%s'", existing.Nisn, nisn))
 				existing.Nisn = nisn
+			}
+			if existing.Nis != nis {
+				changes = append(changes, fmt.Sprintf("NIS '%s' -> '%s'", existing.Nis, nis))
+				existing.Nis = nis
 			}
 			existing.JenisKelamin = jk
 			existing.TanggalLahir = tglLahir
@@ -818,7 +843,11 @@ func (s *DapodikService) syncSiswa(db *gorm.DB, dryRun bool, preserveManual bool
 
 			toUpdate = append(toUpdate, *existing)
 			stat.Updated++
-			details = append(details, fmt.Sprintf("Siswa '%s' diperbarui (%s)", nama, strings.Join(changes, ", ")))
+			if len(changes) > 0 {
+				details = append(details, fmt.Sprintf("Siswa '%s' diperbarui (%s)", nama, strings.Join(changes, ", ")))
+			} else {
+				details = append(details, fmt.Sprintf("Siswa '%s' diperbarui (sinkronisasi metadata)", nama))
+			}
 		} else {
 			newStudent := models.Student{
 				ID:                  pdID,
@@ -855,7 +884,7 @@ func (s *DapodikService) syncSiswa(db *gorm.DB, dryRun bool, preserveManual bool
 			if err := tx.Clauses(clause.OnConflict{
 				Columns: []clause.Column{{Name: "id"}},
 				DoUpdates: clause.AssignmentColumns([]string{
-					"name", "rombel_id", "nisn", "jenis_kelamin",
+					"name", "rombel_id", "nisn", "nis", "jenis_kelamin",
 					"tanggal_lahir", "tempat_lahir", "dapodik_data_hash",
 					"dapodik_last_synced_at", "updated_at",
 				}),

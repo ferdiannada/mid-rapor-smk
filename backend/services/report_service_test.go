@@ -149,6 +149,100 @@ func TestGroupGradesByKelompokWithPreloadedGroups(t *testing.T) {
 	}
 }
 
+func TestFormatSemesterByTingkat(t *testing.T) {
+	cases := []struct {
+		name       string
+		tingkat    int
+		rombelName string
+		semester   int
+		expected   string
+	}{
+		{"Kelas X Ganjil", 10, "X TKR 2", 1, "1 (Ganjil)"},
+		{"Kelas X Genap", 10, "X TKR 2", 2, "2 (Genap)"},
+		{"Kelas XI Ganjil", 11, "XI RPL 1", 1, "3 (Ganjil)"},
+		{"Kelas XI Genap", 11, "XI RPL 1", 2, "4 (Genap)"},
+		{"Kelas XII Ganjil", 12, "XII DPB", 1, "5 (Ganjil)"},
+		{"Kelas XII Genap", 12, "XII DPB", 2, "6 (Genap)"},
+		{"Fallback name XII when tingkat 0", 0, "XII DPB", 1, "5 (Ganjil)"},
+		{"Fallback name XI when tingkat 0", 0, "XI TKR 1", 1, "3 (Ganjil)"},
+		{"Fallback name X when tingkat 0", 0, "X TKJ 1", 2, "2 (Genap)"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FormatSemesterByTingkat(tc.tingkat, tc.rombelName, tc.semester)
+			if got != tc.expected {
+				t.Errorf("FormatSemesterByTingkat(%d, %q, %d) = %q, want %q",
+					tc.tingkat, tc.rombelName, tc.semester, got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestFormatSemesterByTingkatFlexibleFormats(t *testing.T) {
+	cases := []struct {
+		name     string
+		tingkat  int
+		semester int
+		format   string
+		expected string
+	}{
+		{"tiered_label XII Ganjil", 12, 1, models.SemesterFormatTieredLabel, "5 (Ganjil)"},
+		{"tiered_number X Ganjil", 10, 1, models.SemesterFormatTieredNumber, "1"},
+		{"tiered_number XI Ganjil", 11, 1, models.SemesterFormatTieredNumber, "3"},
+		{"tiered_number XII Ganjil", 12, 1, models.SemesterFormatTieredNumber, "5"},
+		{"tiered_number XII Genap", 12, 2, models.SemesterFormatTieredNumber, "6"},
+		{"standard_label XI Ganjil", 11, 1, models.SemesterFormatStandardLabel, "1 (Ganjil)"},
+		{"standard_label XII Genap", 12, 2, models.SemesterFormatStandardLabel, "2 (Genap)"},
+		{"standard_number XII Ganjil", 12, 1, models.SemesterFormatStandardNumber, "1"},
+		{"standard_number XII Genap", 12, 2, models.SemesterFormatStandardNumber, "2"},
+		{"unknown format falls back to tiered_label", 11, 1, "invalid_mode", "3 (Ganjil)"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FormatSemesterByTingkat(tc.tingkat, "", tc.semester, tc.format)
+			if got != tc.expected {
+				t.Errorf("FormatSemesterByTingkat(%d, %d, %q) = %q, want %q",
+					tc.tingkat, tc.semester, tc.format, got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestGenerateReportHTMLNisNisnAndTieredSemester(t *testing.T) {
+	svc := NewReportService()
+	reportData := &StudentReportData{
+		SekolahNama:  "SMKS AL AZHAR SEMPU",
+		TahunAjaran:  "2026/2027",
+		Semester:     FormatSemesterByTingkat(12, "XII DPB", 1),
+		Fase:         "Fase F",
+		Kelas:        "XII DPB",
+		TanggalCetak: "23 Desember 2026",
+		KotaSekolah:  "Banyuwangi",
+		Student: models.Student{
+			Name: "ANA RODIYA",
+			Nis:  "4282/073.119",
+			Nisn: "3065877337",
+		},
+	}
+
+	html, err := svc.GenerateReportHTML(reportData)
+	if err != nil {
+		t.Fatalf("GenerateReportHTML returned error: %v", err)
+	}
+
+	for _, want := range []string{
+		"4282/073.119 / 3065877337",
+		"5 (Ganjil)",
+		"23 Desember 2026",
+	} {
+		if !containsString(html, want) {
+			t.Errorf("Expected HTML to contain %q", want)
+		}
+	}
+}
+
 func containsString(s, substr string) bool {
 	return len(s) >= len(substr) && (s == substr || len(substr) == 0 || (len(s) > 0 && len(substr) > 0 && stringContains(s, substr)))
 }

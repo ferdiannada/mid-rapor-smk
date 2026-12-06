@@ -78,6 +78,15 @@ const Attendance = lazyRetry(() =>
   import('./pages/Attendance').then((m) => ({ default: m.Attendance }))
 );
 const Reports = lazyRetry(() => import('./pages/Reports').then((m) => ({ default: m.Reports })));
+const PklManagement = lazyRetry(() =>
+  import('./pages/PklManagement').then((m) => ({ default: m.PklManagement }))
+);
+const PklGradeInput = lazyRetry(() =>
+  import('./pages/PklGradeInput').then((m) => ({ default: m.PklGradeInput }))
+);
+const PklReports = lazyRetry(() =>
+  import('./pages/PklReports').then((m) => ({ default: m.PklReports }))
+);
 
 // Protected Layout Frame
 const ProtectedLayout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -187,6 +196,24 @@ const GuruRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 const WaliKelasRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user } = useAuth();
   if (!user?.wali_kelas_rombel) {
+    return <Navigate to="/" replace />;
+  }
+  return <>{children}</>;
+};
+
+// Admin or K3 Route Guard (PKL Management)
+const AdminOrK3Route: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user } = useAuth();
+  if (user?.role !== 'admin' && !user?.is_k3) {
+    return <Navigate to="/" replace />;
+  }
+  return <>{children}</>;
+};
+
+// PKL Pembimbing Route Guard
+const PklPembimbingRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user } = useAuth();
+  if (!user?.is_pkl_pembimbing) {
     return <Navigate to="/" replace />;
   }
   return <>{children}</>;
@@ -336,6 +363,34 @@ export const App: React.FC = () => {
                   element={
                     <ProtectedLayout>
                       <Reports />
+                    </ProtectedLayout>
+                  }
+                />
+                <Route
+                  path="/pkl/manage"
+                  element={
+                    <ProtectedLayout>
+                      <AdminOrK3Route>
+                        <PklManagement />
+                      </AdminOrK3Route>
+                    </ProtectedLayout>
+                  }
+                />
+                <Route
+                  path="/pkl/grades"
+                  element={
+                    <ProtectedLayout>
+                      <PklPembimbingRoute>
+                        <PklGradeInput />
+                      </PklPembimbingRoute>
+                    </ProtectedLayout>
+                  }
+                />
+                <Route
+                  path="/pkl/reports"
+                  element={
+                    <ProtectedLayout>
+                      <PklReports />
                     </ProtectedLayout>
                   }
                 />

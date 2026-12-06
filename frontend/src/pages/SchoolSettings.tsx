@@ -18,8 +18,36 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { schoolService } from '../services/school.service';
-import { SchoolProfile } from '../types';
+import { SchoolProfile, SemesterFormat } from '../types';
 import { M3Card, M3Button, M3TextField, M3Chip } from '../components/m3';
+
+const SEMESTER_FORMAT_OPTIONS: { value: SemesterFormat; label: string }[] = [
+  {
+    value: 'tiered_label',
+    label: 'Berjenjang + Keterangan (Kelas X: 1, XI: 3, XII: 5)',
+  },
+  {
+    value: 'tiered_number',
+    label: 'Berjenjang Angka Saja (Kelas X: 1, XI: 3, XII: 5)',
+  },
+  {
+    value: 'standard_label',
+    label: 'Standar per Tahun + Keterangan (Semua Kelas: 1 / 2)',
+  },
+  {
+    value: 'standard_number',
+    label: 'Standar Angka Saja / e-Rapor (Semua Kelas: 1 / 2)',
+  },
+];
+
+const previewSemesterLabel = (tingkat: 10 | 11 | 12, semester: 1 | 2, format: SemesterFormat) => {
+  const isTiered = format === 'tiered_label' || format === 'tiered_number';
+  const num = isTiered ? (tingkat - 10) * 2 + semester : semester;
+  if (format === 'tiered_number' || format === 'standard_number') {
+    return `${num}`;
+  }
+  return `${num} (${semester === 1 ? 'Ganjil' : 'Genap'})`;
+};
 import { Skeleton } from '../components/common/Skeleton';
 
 export const SchoolSettings: React.FC = () => {
@@ -59,9 +87,11 @@ export const SchoolSettings: React.FC = () => {
   const [titimangsaTempat, setTitimangsaTempat] = useState('');
   const [tanggalRaporPTS, setTanggalRaporPTS] = useState('');
   const [tanggalRaporPAS, setTanggalRaporPAS] = useState('');
+  const [semesterFormat, setSemesterFormat] = useState<SemesterFormat>('tiered_label');
 
   const bentukPendidikanId = useId();
   const statusSekolahId = useId();
+  const semesterFormatId = useId();
 
   const fetchProfile = useCallback(async () => {
     setIsLoading(true);
@@ -94,6 +124,7 @@ export const SchoolSettings: React.FC = () => {
       setTitimangsaTempat(p.titimangsa_tempat || '');
       setTanggalRaporPTS(p.tanggal_rapor_pts || '');
       setTanggalRaporPAS(p.tanggal_rapor_pas || '');
+      setSemesterFormat(p.semester_format || 'tiered_label');
       setHasUnsavedChanges(false);
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal memuat profil identitas sekolah');
@@ -202,6 +233,7 @@ export const SchoolSettings: React.FC = () => {
         titimangsa_tempat: titimangsaTempat.trim(),
         tanggal_rapor_pts: tanggalRaporPTS.trim(),
         tanggal_rapor_pas: tanggalRaporPAS.trim(),
+        semester_format: semesterFormat,
       };
 
       await schoolService.updateProfile(payload);
@@ -798,6 +830,56 @@ export const SchoolSettings: React.FC = () => {
               onChange={(e) => handleFieldChange(setTanggalRaporPAS, e.target.value)}
               helperText="Digunakan saat semester berjenis akhir semester"
             />
+
+            <div className="md:col-span-2 flex flex-col gap-2 pt-1">
+              <label
+                htmlFor={semesterFormatId}
+                className="text-xs font-semibold px-1 tracking-wide text-m3-on-surface-variant"
+              >
+                Format Penomoran Semester di Rapor
+              </label>
+              <select
+                id={semesterFormatId}
+                value={semesterFormat}
+                onChange={(e) => {
+                  setSemesterFormat(e.target.value as SemesterFormat);
+                  setHasUnsavedChanges(true);
+                }}
+                className="w-full min-h-[44px] bg-m3-surface text-m3-on-surface text-xs sm:text-sm rounded-xl py-2.5 px-3.5 border border-m3-outline-variant hover:border-m3-outline focus:border-m3-primary focus-visible:ring-2 focus-visible:ring-m3-primary/40 outline-none transition-all"
+              >
+                {SEMESTER_FORMAT_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+
+              <div className="rounded-xl bg-m3-surface border border-m3-outline-variant/40 p-3">
+                <p className="text-[11px] font-semibold text-m3-on-surface-variant mb-2">
+                  Pratinjau tampilan kolom Semester pada cetak rapor:
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                  {([
+                    { label: 'Kelas X', tingkat: 10 },
+                    { label: 'Kelas XI', tingkat: 11 },
+                    { label: 'Kelas XII', tingkat: 12 },
+                  ] as const).map((item) => (
+                    <div
+                      key={item.tingkat}
+                      className="rounded-lg bg-m3-surface-container-low px-3 py-2 border border-m3-outline-variant/30"
+                    >
+                      <span className="font-bold text-m3-on-surface block">{item.label}</span>
+                      <span className="text-m3-on-surface-variant">
+                        Ganjil: <strong className="text-m3-on-surface">{previewSemesterLabel(item.tingkat, 1, semesterFormat)}</strong>
+                      </span>
+                      <span className="text-m3-on-surface-variant block">
+                        Genap: <strong className="text-m3-on-surface">{previewSemesterLabel(item.tingkat, 2, semesterFormat)}</strong>
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
           </div>
         </M3Card>
 

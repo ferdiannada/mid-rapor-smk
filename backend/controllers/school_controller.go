@@ -39,8 +39,11 @@ func (ctrl *SchoolController) GetProfile(c *gin.Context) {
 			KepalaSekolahNama: "Drs. H. Mulyadi, M.Pd.",
 			KepalaSekolahNIP:  "196805121994031004",
 			TitimangsaTempat:  "Jakarta",
+			SemesterFormat:    models.SemesterFormatTieredLabel,
 		}
 	}
+
+	profile.SemesterFormat = models.NormalizeSemesterFormat(profile.SemesterFormat)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -81,6 +84,7 @@ func (ctrl *SchoolController) UpdateProfile(c *gin.Context) {
 
 	input.NamaSekolah = namaSekolah
 	input.NPSN = npsn
+	input.SemesterFormat = models.NormalizeSemesterFormat(input.SemesterFormat)
 
 	currentUserID, _ := c.Get("userID")
 	currentUserIDStr, _ := currentUserID.(string)

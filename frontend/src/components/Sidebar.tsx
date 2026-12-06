@@ -15,6 +15,9 @@ import {
   Layers,
   Target,
   Building2,
+  Briefcase,
+  ClipboardCheck,
+  FileCheck2,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -80,16 +83,22 @@ export const Sidebar: React.FC<SidebarProps> = ({ mobileOpen = false, onCloseMob
 
   const isWaliKelas = Boolean(user?.wali_kelas_rombel);
   const isAdmin = user?.role === 'admin';
+  const isK3 = Boolean(user?.is_k3);
+  const isPklPembimbing = Boolean(user?.is_pkl_pembimbing);
+  const canViewPklReports = isAdmin || isWaliKelas || isK3 || isPklPembimbing;
 
   const navItems = [
     { to: '/', label: 'Dashboard', icon: LayoutDashboard, show: true },
     { to: '/learning-objectives', label: 'Tujuan Pembelajaran (TP)', icon: Target, show: true },
     { to: '/grades/input', label: 'Input Nilai Mapel', icon: Award, show: !isAdmin },
+    { to: '/pkl/grades', label: 'Input Nilai PKL', icon: ClipboardCheck, show: isPklPembimbing },
+    { to: '/pkl/manage', label: 'Kelola PKL', icon: Briefcase, show: isAdmin || isK3 },
     { to: '/grades/recap', label: 'Rekap Nilai Siswa', icon: FileSpreadsheet, show: isAdmin || isWaliKelas },
     { to: '/students', label: 'Data Peserta Didik', icon: Users, show: true },
     { to: '/settings/teachers', label: 'Manajemen Guru & PTK', icon: GraduationCap, show: isAdmin },
     { to: '/attendance', label: 'Kehadiran & Catatan', icon: CalendarCheck, show: isWaliKelas },
     { to: '/reports', label: 'Cetak Rapor', icon: Printer, show: isAdmin || isWaliKelas },
+    { to: '/pkl/reports', label: 'Cetak Rapor PKL', icon: FileCheck2, show: canViewPklReports },
     { to: '/settings/school', label: 'Identitas Sekolah', icon: Building2, show: isAdmin },
     { to: '/settings/subjects', label: 'Mata Pelajaran & TP', icon: BookOpen, show: isAdmin },
     { to: '/settings/subject-groups', label: 'Kelompok Mata Pelajaran', icon: Layers, show: isAdmin },

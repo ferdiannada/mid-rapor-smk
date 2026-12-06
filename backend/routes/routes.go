@@ -65,6 +65,7 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 	reportCtrl := controllers.NewReportController()
 	adminMasterCtrl := controllers.NewAdminMasterController()
 	schoolCtrl := controllers.NewSchoolController()
+	pklCtrl := controllers.NewPklController()
 
 	v1 := router.Group("/api/v1")
 	{
@@ -132,6 +133,49 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 			protected.GET("/reports/:student_id/pdf", middleware.RequireStudentReportAccess("student_id"), reportCtrl.GetStudentReportPDF)
 			protected.GET("/reports/rombel/:rombel_id/zip", middleware.RequireRombelReportAccess("rombel_id"), reportCtrl.GetRombelReportZip)
 
+			// Modul PKL (Admin, K3, Guru Pembimbing, & Rapor PKL Terpisah)
+			pklGroup := protected.Group("/pkl")
+			{
+				pklGroup.GET("/jurusans", pklCtrl.GetAvailableJurusans)
+				pklGroup.GET("/teachers", pklCtrl.GetPklTeachers)
+
+				// Master DUDIKA
+				pklGroup.GET("/dudikas", pklCtrl.ListDudikas)
+				pklGroup.POST("/dudikas", pklCtrl.CreateDudika)
+				pklGroup.PUT("/dudikas/:id", pklCtrl.UpdateDudika)
+				pklGroup.DELETE("/dudikas/:id", pklCtrl.DeleteDudika)
+
+				// Kelompok & Penempatan PKL
+				pklGroup.GET("/groups", pklCtrl.ListPklGroups)
+				pklGroup.GET("/groups/my", pklCtrl.GetMyPklGroups)
+				pklGroup.GET("/available-students", pklCtrl.GetAvailableStudents)
+				pklGroup.POST("/groups", pklCtrl.CreatePklGroup)
+				pklGroup.PUT("/groups/:id", pklCtrl.UpdatePklGroup)
+				pklGroup.DELETE("/groups/:id", pklCtrl.DeletePklGroup)
+
+				// TP PKL (4 Elemen per Jurusan)
+				pklGroup.GET("/learning-objectives", pklCtrl.ListPklLearningObjectives)
+				pklGroup.POST("/learning-objectives", pklCtrl.CreatePklLearningObjective)
+				pklGroup.PUT("/learning-objectives/:id", pklCtrl.UpdatePklLearningObjective)
+				pklGroup.DELETE("/learning-objectives/:id", pklCtrl.DeletePklLearningObjective)
+
+				// Penilaian PKL oleh Guru Pembimbing
+				pklGroup.GET("/groups/:id/grades", pklCtrl.GetPklGroupGrades)
+				pklGroup.POST("/groups/:id/grades", pklCtrl.BatchSavePklGrades)
+				pklGroup.POST("/groups/:id/generate-descriptions", pklCtrl.GeneratePklDescriptions)
+
+				// Monitoring & Ekspor Data Sertifikat
+				pklGroup.GET("/monitoring", pklCtrl.GetPklMonitoring)
+				pklGroup.GET("/export-certificate-data", pklCtrl.ExportPklCertificateCSV)
+
+				// Rapor PKL Terpisah (Preview, HTML, PDF, Batch ZIP)
+				pklGroup.GET("/reports/rombels", pklCtrl.GetPklReportRombels)
+				pklGroup.GET("/reports/:student_id/preview", pklCtrl.GetPklStudentReportPreview)
+				pklGroup.GET("/reports/:student_id/html", pklCtrl.GetPklStudentReportHTML)
+				pklGroup.GET("/reports/:student_id/pdf", pklCtrl.GetPklStudentReportPDF)
+				pklGroup.GET("/reports/rombel/:rombel_id/zip", pklCtrl.GetPklRombelReportZip)
+			}
+
 			// Admin Only
 			adminOnly := protected.Group("/admin")
 			adminOnly.Use(middleware.RoleMiddleware(models.RoleAdmin))
@@ -188,6 +232,11 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 				// 7. Pengelolaan Identitas Sekolah
 				adminOnly.PUT("/school-profile", schoolCtrl.UpdateProfile)
 				adminOnly.POST("/school-profile/logo", schoolCtrl.UploadLogo)
+
+				// 8. Penugasan K3 (Ketua Kompetensi Keahlian)
+				adminOnly.GET("/k3-assignments", pklCtrl.GetK3Assignments)
+				adminOnly.POST("/k3-assignments", pklCtrl.CreateK3Assignment)
+				adminOnly.DELETE("/k3-assignments/:id", pklCtrl.DeleteK3Assignment)
 			}
 		}
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
 	"rapor-smk-backend/utils"
@@ -77,8 +78,10 @@ func (ctrl *AuthController) Login(c *gin.Context) {
 		return
 	}
 
-	// Check if this user is a wali kelas
+	// Check if this user is a wali kelas, K3, or PKL pembimbing
 	rombelPerwalian := getActiveWaliRombel(user.ID)
+	k3Assignments := utils.GetUserK3Assignments(db, user.ID)
+	isPklPembimbing := isActivePklPembimbing(db, user.ID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -93,6 +96,9 @@ func (ctrl *AuthController) Login(c *gin.Context) {
 			"phone":               user.Phone,
 			"is_initial_password": user.IsInitialPassword,
 			"wali_kelas_rombel":   rombelPerwalian,
+			"k3_assignments":      k3Assignments,
+			"is_k3":               len(k3Assignments) > 0,
+			"is_pkl_pembimbing":   isPklPembimbing,
 		},
 	})
 }
@@ -188,6 +194,8 @@ func (ctrl *AuthController) GetMe(c *gin.Context) {
 	}
 
 	rombelPerwalian := getActiveWaliRombel(user.ID)
+	k3Assignments := utils.GetUserK3Assignments(db, user.ID)
+	isPklPembimbing := isActivePklPembimbing(db, user.ID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status": "success",
@@ -201,8 +209,23 @@ func (ctrl *AuthController) GetMe(c *gin.Context) {
 			"dapodik_id":          user.DapodikID,
 			"is_initial_password": user.IsInitialPassword,
 			"wali_kelas_rombel":   rombelPerwalian,
+			"k3_assignments":      k3Assignments,
+			"is_k3":               len(k3Assignments) > 0,
+			"is_pkl_pembimbing":   isPklPembimbing,
 		},
 	})
+}
+
+func isActivePklPembimbing(db *gorm.DB, userID string) bool {
+	if db == nil || userID == "" {
+		return false
+	}
+	var activeSem models.Semester
+	semID := ""
+	if err := db.Where("is_active = ?", true).First(&activeSem).Error; err == nil {
+		semID = activeSem.ID
+	}
+	return utils.IsUserPklPembimbing(db, userID, semID)
 }
 
 // getActiveWaliRombel mencari rombel binaan untuk guru.

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -80,8 +81,8 @@ func (s *DapodikService) fetch(endpoint string) ([]byte, error) {
 		return s.getMockData(endpoint)
 	}
 
-	url := fmt.Sprintf("%s/WebService/%s?npsn=%s", s.BaseURL, endpoint, s.NPSN)
-	req, err := http.NewRequest("GET", url, nil)
+	targetURL := fmt.Sprintf("%s/WebService/%s?npsn=%s", s.BaseURL, endpoint, url.QueryEscape(s.NPSN))
+	req, err := http.NewRequest("GET", targetURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("gagal membuat request ke Dapodik (%s): %w", endpoint, err)
 	}

@@ -303,12 +303,38 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 		tpMap[tp.ID] = tp
 	}
 
-	// Load student names if needed
+	// Load student names & validate membership in target rombel (prevents cross-class IDOR)
 	var students []models.Student
 	db.Where("rombel_id = ?", input.RombelID).Find(&students)
-	studentMap := make(map[string]string)
+	studentMap := make(map[string]string, len(students))
 	for _, s := range students {
 		studentMap[s.ID] = s.Name
+	}
+
+	for _, sg := range input.Grades {
+		if _, belongs := studentMap[sg.StudentID]; !belongs {
+			c.JSON(http.StatusForbidden, gin.H{
+				"status":  "error",
+				"message": "Akses ditolak: Terdapat peserta didik yang bukan anggota rombongan belajar ini",
+			})
+			return
+		}
+		if sg.NilaiAkhir != nil && (*sg.NilaiAkhir < 0 || *sg.NilaiAkhir > 100) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": "Nilai akhir harus berada di rentang 0 sampai 100",
+			})
+			return
+		}
+		for _, tp := range sg.TPScores {
+			if tp.Nilai < 0 || tp.Nilai > 100 {
+				c.JSON(http.StatusBadRequest, gin.H{
+					"status":  "error",
+					"message": "Nilai Tujuan Pembelajaran harus berada di rentang 0 sampai 100",
+				})
+				return
+			}
+		}
 	}
 
 	// Mulai transaksi database lebih awal untuk mengunci proses dan memastikan konsistensi ID

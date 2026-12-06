@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"gorm.io/gorm"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/utils"
 )
 
 type DapodikConfigController struct {
@@ -139,11 +141,13 @@ func (ctrl *DapodikConfigController) SaveConfig(c *gin.Context) {
 		return
 	}
 
-	host := strings.TrimSpace(input.DapodikHost)
-	host = strings.TrimPrefix(host, "http://")
-	host = strings.TrimPrefix(host, "https://")
-	if parts := strings.Split(host, ":"); len(parts) > 0 {
-		host = parts[0]
+	host, hostErr := utils.ValidateDapodikHostPort(input.DapodikHost, input.DapodikPort)
+	if hostErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": hostErr.Error(),
+		})
+		return
 	}
 
 	name := strings.TrimSpace(input.Name)
@@ -154,6 +158,8 @@ func (ctrl *DapodikConfigController) SaveConfig(c *gin.Context) {
 	timeoutSec := input.TimeoutSeconds
 	if timeoutSec <= 0 {
 		timeoutSec = 10
+	} else if timeoutSec > 60 {
+		timeoutSec = 60
 	}
 
 	token := strings.TrimSpace(input.DapodikToken)
@@ -370,13 +376,19 @@ func (ctrl *DapodikConfigController) TestConnection(c *gin.Context) {
 
 	if timeoutSec <= 0 {
 		timeoutSec = 5
+	} else if timeoutSec > 60 {
+		timeoutSec = 60
 	}
 
-	host = strings.TrimPrefix(host, "http://")
-	host = strings.TrimPrefix(host, "https://")
-	if parts := strings.Split(host, ":"); len(parts) > 0 {
-		host = parts[0]
+	validatedHost, hostErr := utils.ValidateDapodikHostPort(host, port)
+	if hostErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "failed",
+			"message": hostErr.Error(),
+		})
+		return
 	}
+	host = validatedHost
 
 	if host == "" || port <= 0 || token == "" || npsn == "" {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -386,7 +398,7 @@ func (ctrl *DapodikConfigController) TestConnection(c *gin.Context) {
 		return
 	}
 
-	targetURL := fmt.Sprintf("http://%s:%d/WebService/getGtk?npsn=%s", host, port, npsn)
+	targetURL := fmt.Sprintf("http://%s:%d/WebService/getGtk?npsn=%s", host, port, url.QueryEscape(npsn))
 	req, err := http.NewRequest("GET", targetURL, nil)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{

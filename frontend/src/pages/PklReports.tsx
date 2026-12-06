@@ -12,7 +12,6 @@ import {
   Briefcase,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { masterService } from '../services/master.service';
 import { pklService } from '../services/pkl.service';
 import { Rombel, Student, PklStudentReportData } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
@@ -82,9 +81,11 @@ export const PklReports: React.FC = () => {
 
   useEffect(() => {
     if (!selectedRombelId) return;
+    let cancelled = false;
     const fetchStudents = async () => {
       try {
-        const res = await masterService.getRombelStudents(selectedRombelId);
+        const res = await pklService.getReportRombelStudents(selectedRombelId);
+        if (cancelled) return;
         const stList = res.students || [];
         setStudents(stList);
         if (stList.length > 0) {
@@ -94,10 +95,13 @@ export const PklReports: React.FC = () => {
           setReportData(null);
         }
       } catch (err: any) {
-        setError(err.message || 'Gagal memuat siswa rombel');
+        if (!cancelled) setError(err.message || 'Gagal memuat siswa rombel');
       }
     };
     fetchStudents();
+    return () => {
+      cancelled = true;
+    };
   }, [selectedRombelId]);
 
   useEffect(() => {
@@ -105,20 +109,26 @@ export const PklReports: React.FC = () => {
       setReportData(null);
       return;
     }
+    let cancelled = false;
     const fetchPreview = async () => {
       setLoadingReport(true);
       setError(null);
       try {
         const res = await pklService.getStudentReportPreview(selectedStudentId);
-        setReportData(res.report);
+        if (!cancelled) setReportData(res.report);
       } catch (err: any) {
-        setReportData(null);
-        setError(err.message || 'Gagal memuat pratinjau Rapor PKL');
+        if (!cancelled) {
+          setReportData(null);
+          setError(err.message || 'Gagal memuat pratinjau Rapor PKL');
+        }
       } finally {
-        setLoadingReport(false);
+        if (!cancelled) setLoadingReport(false);
       }
     };
     fetchPreview();
+    return () => {
+      cancelled = true;
+    };
   }, [selectedStudentId]);
 
   const filteredStudents = useMemo(() => {

@@ -171,9 +171,25 @@ func (ctrl *WaliKelasController) BatchSaveAttendance(c *gin.Context) {
 		return
 	}
 
+	// Verify every student_id belongs to input.RombelID (prevents cross-rombel IDOR)
+	var rombelStudentIDs []string
+	db.Model(&models.Student{}).Where("rombel_id = ?", input.RombelID).Pluck("id", &rombelStudentIDs)
+	validStudents := make(map[string]bool, len(rombelStudentIDs))
+	for _, sid := range rombelStudentIDs {
+		validStudents[sid] = true
+	}
+
 	var attendancesToSave []models.Attendance
 	now := time.Now()
 	for _, item := range input.Attendances {
+		if !validStudents[item.StudentID] {
+			utils.Forbidden(c, "Akses ditolak: Terdapat siswa yang bukan anggota rombel perwalian Anda")
+			return
+		}
+		if item.Sakit < 0 || item.Izin < 0 || item.TanpaKeterangan < 0 {
+			utils.BadRequest(c, "Jumlah ketidakhadiran tidak boleh bernilai negatif")
+			return
+		}
 		att := models.Attendance{
 			ID:              uuid.New().String(),
 			StudentID:       item.StudentID,
@@ -294,6 +310,10 @@ func (ctrl *WaliKelasController) SaveExtracurricular(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data ekstrakurikuler tidak ditemukan"})
 			return
 		}
+		if item.RombelID != input.RombelID {
+			utils.Forbidden(c, "Akses ditolak: Data ekstrakurikuler tersebut bukan milik rombel perwalian Anda")
+			return
+		}
 		item.NamaEkskul = input.NamaEkskul
 		item.Predikat = input.Predikat
 		item.Keterangan = input.Keterangan
@@ -304,6 +324,14 @@ func (ctrl *WaliKelasController) SaveExtracurricular(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"status": "success", "message": "Ekstrakurikuler berhasil diperbarui", "extracurricular": item})
+		return
+	}
+
+	// Verify student belongs to input.RombelID (prevents cross-rombel IDOR)
+	var stuCount int64
+	db.Model(&models.Student{}).Where("id = ? AND rombel_id = ?", input.StudentID, input.RombelID).Count(&stuCount)
+	if stuCount == 0 {
+		utils.Forbidden(c, "Akses ditolak: Peserta didik bukan anggota rombel perwalian Anda")
 		return
 	}
 
@@ -451,9 +479,21 @@ func (ctrl *WaliKelasController) BatchSaveWaliNotes(c *gin.Context) {
 		return
 	}
 
+	// Verify every student_id belongs to input.RombelID (prevents cross-rombel IDOR)
+	var rombelStudentIDs []string
+	db.Model(&models.Student{}).Where("rombel_id = ?", input.RombelID).Pluck("id", &rombelStudentIDs)
+	validStudents := make(map[string]bool, len(rombelStudentIDs))
+	for _, sid := range rombelStudentIDs {
+		validStudents[sid] = true
+	}
+
 	var notesToSave []models.WaliKelasNote
 	now := time.Now()
 	for _, item := range input.Notes {
+		if !validStudents[item.StudentID] {
+			utils.Forbidden(c, "Akses ditolak: Terdapat siswa yang bukan anggota rombel perwalian Anda")
+			return
+		}
 		note := models.WaliKelasNote{
 			ID:         uuid.New().String(),
 			StudentID:  item.StudentID,

@@ -3,6 +3,7 @@ package middleware
 import (
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -10,8 +11,8 @@ import (
 )
 
 type clientLimiter struct {
-	limiter  *rate.Limiter
-	lastSeen time.Time
+	limiter      *rate.Limiter
+	lastSeenUnix int64
 }
 
 type IPRateLimiter struct {
@@ -30,11 +31,13 @@ func NewIPRateLimiter(r rate.Limit, b int) *IPRateLimiter {
 
 	// Periodically cleanup stale clients every 5 minutes
 	go func() {
-		for {
-			time.Sleep(5 * time.Minute)
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			cutoff := time.Now().Add(-10 * time.Minute).Unix()
 			i.mu.Lock()
 			for ip, client := range i.clients {
-				if time.Since(client.lastSeen) > 10*time.Minute {
+				if atomic.LoadInt64(&client.lastSeenUnix) < cutoff {
 					delete(i.clients, ip)
 				}
 			}
@@ -45,19 +48,31 @@ func NewIPRateLimiter(r rate.Limit, b int) *IPRateLimiter {
 	return i
 }
 
+// getLimiter uses a read-lock fast path with atomic lastSeen updates to eliminate write-lock contention on hot IPs.
 func (i *IPRateLimiter) getLimiter(ip string) *rate.Limiter {
-	i.mu.Lock()
-	defer i.mu.Unlock()
+	now := time.Now().Unix()
 
+	i.mu.RLock()
 	client, exists := i.clients[ip]
-	if !exists {
-		limiter := rate.NewLimiter(i.rate, i.burst)
-		i.clients[ip] = &clientLimiter{limiter: limiter, lastSeen: time.Now()}
-		return limiter
+	i.mu.RUnlock()
+	if exists {
+		atomic.StoreInt64(&client.lastSeenUnix, now)
+		return client.limiter
 	}
 
-	client.lastSeen = time.Now()
-	return client.limiter
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if client, exists = i.clients[ip]; exists {
+		atomic.StoreInt64(&client.lastSeenUnix, now)
+		return client.limiter
+	}
+
+	limiter := rate.NewLimiter(i.rate, i.burst)
+	i.clients[ip] = &clientLimiter{
+		limiter:      limiter,
+		lastSeenUnix: now,
+	}
+	return limiter
 }
 
 // RateLimitMiddleware protects API from traffic spikes & DDoS

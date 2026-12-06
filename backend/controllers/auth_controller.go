@@ -10,6 +10,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 	"rapor-smk-backend/config"
+	"rapor-smk-backend/middleware"
 	"rapor-smk-backend/models"
 	"rapor-smk-backend/utils"
 )
@@ -171,6 +172,8 @@ func (ctrl *AuthController) ChangePassword(c *gin.Context) {
 		})
 		return
 	}
+
+	middleware.InvalidateUserAuthCache(user.ID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",

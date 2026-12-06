@@ -18,6 +18,7 @@ import (
 	"gorm.io/gorm"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/utils"
 )
 
 type StudentReportData struct {
@@ -309,7 +310,15 @@ func ShouldIncludeMasterSubject(s models.Subject, tingkat int) bool {
 
 // DiscoverRombelSubjects menggabungkan penugasan mengajar, nilai yang telah diinput, dan mapel kurikulum nasional wajib
 func (s *ReportService) DiscoverRombelSubjects(db *gorm.DB, rombelID string, tingkat int, semesterID string) ([]DiscoveredSubject, error) {
-	// 1. Ambil Penugasan Mengajar eksisting di rombel ini
+	// 1. Ambil seluruh Master Subjects sekali (menghindari query berulang di dalam loop)
+	var allMasterSubjects []models.Subject
+	_ = db.Order("kelompok, urutan, nama").Find(&allMasterSubjects).Error
+	masterByID := make(map[string]models.Subject, len(allMasterSubjects))
+	for _, ms := range allMasterSubjects {
+		masterByID[ms.ID] = ms
+	}
+
+	// 2. Ambil Penugasan Mengajar eksisting di rombel ini
 	var assignments []models.TeachingAssignment
 	db.Preload("Subject").Preload("Guru").
 		Where("rombel_id = ?", rombelID).
@@ -335,7 +344,7 @@ func (s *ReportService) DiscoverRombelSubjects(db *gorm.DB, rombelID string, tin
 		}
 	}
 
-	// 2. Ambil mapel dari nilai yang telah diinput untuk rombel dan semester aktif
+	// 3. Ambil mapel dari nilai yang telah diinput untuk rombel dan semester aktif (tanpa N+1 query)
 	if semesterID != "" {
 		var gradedSubjectIDs []string
 		db.Model(&models.Grade{}).
@@ -345,8 +354,7 @@ func (s *ReportService) DiscoverRombelSubjects(db *gorm.DB, rombelID string, tin
 
 		for _, sID := range gradedSubjectIDs {
 			if _, exists := discoveredMap[sID]; !exists && sID != "" {
-				var subj models.Subject
-				if err := db.Where("id = ?", sID).First(&subj).Error; err == nil {
+				if subj, found := masterByID[sID]; found {
 					item := DiscoveredSubject{
 						Subject:  subj,
 						GuruNama: "",
@@ -358,18 +366,15 @@ func (s *ReportService) DiscoverRombelSubjects(db *gorm.DB, rombelID string, tin
 		}
 	}
 
-	// 3. Sertakan Mata Pelajaran Kurikulum Wajib Berdasarkan Tingkat
-	var allMasterSubjects []models.Subject
-	if err := db.Order("kelompok, urutan, nama").Find(&allMasterSubjects).Error; err == nil {
-		for _, ms := range allMasterSubjects {
-			if _, exists := discoveredMap[ms.ID]; !exists && ShouldIncludeMasterSubject(ms, tingkat) {
-				item := DiscoveredSubject{
-					Subject:  ms,
-					GuruNama: "",
-				}
-				discoveredMap[ms.ID] = item
-				discoveredList = append(discoveredList, item)
+	// 4. Sertakan Mata Pelajaran Kurikulum Wajib Berdasarkan Tingkat
+	for _, ms := range allMasterSubjects {
+		if _, exists := discoveredMap[ms.ID]; !exists && ShouldIncludeMasterSubject(ms, tingkat) {
+			item := DiscoveredSubject{
+				Subject:  ms,
+				GuruNama: "",
 			}
+			discoveredMap[ms.ID] = item
+			discoveredList = append(discoveredList, item)
 		}
 	}
 
@@ -615,9 +620,15 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 	}, nil
 }
 
-// GenerateReportHTML builds the complete print-ready HTML for Kurikulum Merdeka Mid Semester
-func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, error) {
-	htmlTmpl := `<!DOCTYPE html>
+var (
+	parsedReportTmpl     *template.Template
+	parsedReportTmplErr  error
+	parsedReportTmplOnce sync.Once
+)
+
+func getCompiledReportTemplate() (*template.Template, error) {
+	parsedReportTmplOnce.Do(func() {
+		htmlTmpl := `<!DOCTYPE html>
 <html lang="id">
 <head>
   <meta charset="UTF-8">
@@ -957,7 +968,7 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
 
 	tmpl, err := template.New("rapor").Funcs(template.FuncMap{
 		"add":     func(a, b int) int { return a + b },
-		"safeURL": func(u string) template.URL { return template.URL(u) },
+		"safeURL": func(u string) template.URL { return template.URL(utils.SanitizeLogoURL(u)) },
 		"cleanFase": func(f string) string {
 			return strings.TrimSpace(strings.TrimPrefix(f, "Fase"))
 		},
@@ -1024,6 +1035,15 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
 			return nip
 		},
 	}).Parse(htmlTmpl)
+		parsedReportTmpl = tmpl
+		parsedReportTmplErr = err
+	})
+	return parsedReportTmpl, parsedReportTmplErr
+}
+
+// GenerateReportHTML builds the complete print-ready HTML for Kurikulum Merdeka Mid Semester
+func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, error) {
+	tmpl, err := getCompiledReportTemplate()
 	if err != nil {
 		return "", err
 	}
@@ -1543,9 +1563,26 @@ func (s *ReportService) GetGradeProgress(db *gorm.DB, semesterID string) ([]Grad
 		Scan(&gradedTotals)
 
 	gradedMap := make(map[string]int64, len(gradedTotals))
+	gradedSubjectsByRombel := make(map[string][]string)
 	for _, gt := range gradedTotals {
 		key := fmt.Sprintf("%s_%s", gt.RombelID, gt.SubjectID)
 		gradedMap[key] = gt.Graded
+		gradedSubjectsByRombel[gt.RombelID] = append(gradedSubjectsByRombel[gt.RombelID], gt.SubjectID)
+	}
+
+	// Bulk load all master subjects and teaching assignments once (eliminates O(Rombels) N+1 queries)
+	var allMasterSubjects []models.Subject
+	_ = db.Order("kelompok, urutan, nama").Find(&allMasterSubjects).Error
+	masterByID := make(map[string]models.Subject, len(allMasterSubjects))
+	for _, ms := range allMasterSubjects {
+		masterByID[ms.ID] = ms
+	}
+
+	var allAssignments []models.TeachingAssignment
+	_ = db.Preload("Subject").Preload("Guru").Find(&allAssignments).Error
+	assignmentsByRombel := make(map[string][]models.TeachingAssignment)
+	for _, a := range allAssignments {
+		assignmentsByRombel[a.RombelID] = append(assignmentsByRombel[a.RombelID], a)
 	}
 
 	progressList := make([]GradeProgressItem, 0)
@@ -1556,9 +1593,44 @@ func (s *ReportService) GetGradeProgress(db *gorm.DB, semesterID string) ([]Grad
 			continue
 		}
 
-		discoveredSubjects, err := s.DiscoverRombelSubjects(db, r.ID, r.Tingkat, sem.ID)
-		if err != nil {
-			continue
+		// Discover subjects in-memory from preloaded assignments, graded subjects, and master curriculum
+		seenSubjects := make(map[string]bool)
+		discoveredSubjects := make([]DiscoveredSubject, 0)
+
+		for _, a := range assignmentsByRombel[r.ID] {
+			if a.Subject != nil && a.Subject.ID != "" && !seenSubjects[a.Subject.ID] {
+				seenSubjects[a.Subject.ID] = true
+				gName := ""
+				if a.Guru != nil {
+					gName = a.Guru.Name
+				}
+				discoveredSubjects = append(discoveredSubjects, DiscoveredSubject{
+					Subject:  *a.Subject,
+					GuruNama: gName,
+				})
+			}
+		}
+
+		for _, sID := range gradedSubjectsByRombel[r.ID] {
+			if !seenSubjects[sID] {
+				if subj, ok := masterByID[sID]; ok {
+					seenSubjects[sID] = true
+					discoveredSubjects = append(discoveredSubjects, DiscoveredSubject{
+						Subject:  subj,
+						GuruNama: "",
+					})
+				}
+			}
+		}
+
+		for _, ms := range allMasterSubjects {
+			if !seenSubjects[ms.ID] && ShouldIncludeMasterSubject(ms, r.Tingkat) {
+				seenSubjects[ms.ID] = true
+				discoveredSubjects = append(discoveredSubjects, DiscoveredSubject{
+					Subject:  ms,
+					GuruNama: "",
+				})
+			}
 		}
 
 		for _, ds := range discoveredSubjects {

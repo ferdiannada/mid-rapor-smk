@@ -703,12 +703,6 @@ func (ctrl *PklController) CreatePklGroup(c *gin.Context) {
 		return
 	}
 
-	students, errMsg := validateGroupStudents(db, sem.ID, jurusanKode, input.StudentIDs, "")
-	if errMsg != "" {
-		utils.BadRequest(c, errMsg)
-		return
-	}
-
 	userID, _ := c.Get("user_id")
 	userIDStr, _ := userID.(string)
 	var createdBy *string
@@ -733,7 +727,21 @@ func (ctrl *PklController) CreatePklGroup(c *gin.Context) {
 		UpdatedAt:          now,
 	}
 
+	var students []models.Student
+	var validationErrMsg string
 	err = db.Transaction(func(tx *gorm.DB) error {
+		// Serialize student placement per semester + jurusan to eliminate check-then-act race conditions
+		if tx.Dialector.Name() == "postgres" {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "pkl_place:"+sem.ID+":"+jurusanKode).Error; err != nil {
+				return err
+			}
+		}
+		var msg string
+		students, msg = validateGroupStudents(tx, sem.ID, jurusanKode, input.StudentIDs, "")
+		if msg != "" {
+			validationErrMsg = msg
+			return fmt.Errorf("validation_failed")
+		}
 		if err := tx.Create(&group).Error; err != nil {
 			return err
 		}
@@ -749,7 +757,15 @@ func (ctrl *PklController) CreatePklGroup(c *gin.Context) {
 		}
 		return tx.Create(&members).Error
 	})
+	if validationErrMsg != "" {
+		utils.BadRequest(c, validationErrMsg)
+		return
+	}
 	if err != nil {
+		if strings.Contains(err.Error(), "uq_pkl_member_student_semester") {
+			utils.BadRequest(c, "Salah satu siswa sudah ditempatkan di kelompok PKL lain pada semester ini")
+			return
+		}
 		utils.InternalError(c, "Gagal membuat kelompok PKL: "+err.Error())
 		return
 	}
@@ -810,14 +826,20 @@ func (ctrl *PklController) UpdatePklGroup(c *gin.Context) {
 		return
 	}
 
-	students, errMsg := validateGroupStudents(db, group.SemesterID, jurusanKode, input.StudentIDs, group.ID)
-	if errMsg != "" {
-		utils.BadRequest(c, errMsg)
-		return
-	}
-
 	now := time.Now()
+	var validationErrMsg string
 	err := db.Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector.Name() == "postgres" {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "pkl_place:"+group.SemesterID+":"+jurusanKode).Error; err != nil {
+				return err
+			}
+		}
+		students, msg := validateGroupStudents(tx, group.SemesterID, jurusanKode, input.StudentIDs, group.ID)
+		if msg != "" {
+			validationErrMsg = msg
+			return fmt.Errorf("validation_failed")
+		}
+
 		group.JurusanKode = jurusanKode
 		group.DudikaID = dudika.ID
 		group.TutorDudikaNama = strings.TrimSpace(input.TutorDudikaNama)
@@ -840,12 +862,16 @@ func (ctrl *PklController) UpdatePklGroup(c *gin.Context) {
 		var currentMembers []models.PklGroupMember
 		tx.Where("pkl_group_id = ?", group.ID).Find(&currentMembers)
 		currentIDSet := make(map[string]bool, len(currentMembers))
+		var removeIDs []string
 		for _, cm := range currentMembers {
 			currentIDSet[cm.StudentID] = true
 			if !newIDSet[cm.StudentID] {
-				if err := tx.Delete(&cm).Error; err != nil {
-					return err
-				}
+				removeIDs = append(removeIDs, cm.ID)
+			}
+		}
+		if len(removeIDs) > 0 {
+			if err := tx.Where("id IN ?", removeIDs).Delete(&models.PklGroupMember{}).Error; err != nil {
+				return err
 			}
 		}
 
@@ -868,7 +894,15 @@ func (ctrl *PklController) UpdatePklGroup(c *gin.Context) {
 		}
 		return nil
 	})
+	if validationErrMsg != "" {
+		utils.BadRequest(c, validationErrMsg)
+		return
+	}
 	if err != nil {
+		if strings.Contains(err.Error(), "uq_pkl_member_student_semester") {
+			utils.BadRequest(c, "Salah satu siswa sudah ditempatkan di kelompok PKL lain pada semester ini")
+			return
+		}
 		utils.InternalError(c, "Gagal memperbarui kelompok PKL: "+err.Error())
 		return
 	}
@@ -1261,6 +1295,37 @@ func (ctrl *PklController) BatchSavePklGrades(c *gin.Context) {
 	savedCount := 0
 
 	err := db.Transaction(func(tx *gorm.DB) error {
+		// Serialize concurrent saves on the same PKL group + semester to prevent detail upsert race conditions
+		if tx.Dialector.Name() == "postgres" {
+			lockKey := fmt.Sprintf("pkl_grades:%s:%s", group.ID, group.SemesterID)
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", lockKey).Error; err != nil {
+				return err
+			}
+		}
+
+		studentIDs := make([]string, 0, len(input.Grades))
+		for _, gItem := range input.Grades {
+			studentIDs = append(studentIDs, gItem.StudentID)
+		}
+
+		// Bulk load existing PKL grades with row lock (1 query instead of N)
+		var existingGrades []models.PklGrade
+		if len(studentIDs) > 0 {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("student_id IN ? AND semester_id = ?", studentIDs, group.SemesterID).
+				Find(&existingGrades).Error; err != nil {
+				return err
+			}
+		}
+		existingMap := make(map[string]models.PklGrade, len(existingGrades))
+		for _, eg := range existingGrades {
+			existingMap[eg.StudentID] = eg
+		}
+
+		gradesToSave := make([]models.PklGrade, 0, len(input.Grades))
+		gradeIDsToClear := make([]string, 0, len(input.Grades))
+		allDetailsToInsert := make([]models.PklGradeDetail, 0, len(input.Grades)*len(tps))
+
 		for _, gItem := range input.Grades {
 			member := memberByStudent[gItem.StudentID]
 			rombelID := ""
@@ -1268,17 +1333,20 @@ func (ctrl *PklController) BatchSavePklGrades(c *gin.Context) {
 				rombelID = member.Student.RombelID
 			}
 
-			var existing models.PklGrade
 			gradeID := uuid.NewString()
-			if err := tx.Where("student_id = ? AND semester_id = ?", gItem.StudentID, group.SemesterID).First(&existing).Error; err == nil {
+			if existing, found := existingMap[gItem.StudentID]; found {
 				gradeID = existing.ID
+			} else {
+				existingMap[gItem.StudentID] = models.PklGrade{ID: gradeID}
 			}
 
 			details := make([]models.PklGradeDetail, 0, len(gItem.TpScores))
+			seenTP := make(map[string]bool, len(gItem.TpScores))
 			for _, ts := range gItem.TpScores {
-				if _, validTP := tpMap[ts.PklLearningObjectiveID]; !validTP {
+				if _, validTP := tpMap[ts.PklLearningObjectiveID]; !validTP || seenTP[ts.PklLearningObjectiveID] {
 					continue
 				}
+				seenTP[ts.PklLearningObjectiveID] = true
 				details = append(details, models.PklGradeDetail{
 					ID:                     uuid.NewString(),
 					PklGradeID:             gradeID,
@@ -1294,7 +1362,7 @@ func (ctrl *PklController) BatchSavePklGrades(c *gin.Context) {
 				desc = ctrl.pklService.GeneratePklDeskripsiCapaian(gItem.NilaiAkhir, details, tpMap)
 			}
 
-			gradeRec := models.PklGrade{
+			gradesToSave = append(gradesToSave, models.PklGrade{
 				ID:                gradeID,
 				PklGroupID:        group.ID,
 				StudentID:         gItem.StudentID,
@@ -1307,29 +1375,39 @@ func (ctrl *PklController) BatchSavePklGrades(c *gin.Context) {
 				InputBy:           inputBy,
 				CreatedAt:         now,
 				UpdatedAt:         now,
-			}
+			})
+			gradeIDsToClear = append(gradeIDsToClear, gradeID)
+			allDetailsToInsert = append(allDetailsToInsert, details...)
+		}
 
+		// 1. Bulk upsert pkl_grades
+		if len(gradesToSave) > 0 {
 			if err := tx.Clauses(clause.OnConflict{
 				Columns: []clause.Column{{Name: "student_id"}, {Name: "semester_id"}},
 				DoUpdates: clause.AssignmentColumns([]string{
 					"pkl_group_id", "rombel_id", "nilai_akhir", "deskripsi_capaian",
 					"kokurikuler", "catatan_pembimbing", "input_by", "updated_at",
 				}),
-			}).Create(&gradeRec).Error; err != nil {
+			}).CreateInBatches(gradesToSave, 100).Error; err != nil {
 				return err
 			}
-
-			if err := tx.Where("pkl_grade_id = ?", gradeID).Delete(&models.PklGradeDetail{}).Error; err != nil {
-				return err
-			}
-			if len(details) > 0 {
-				if err := tx.Create(&details).Error; err != nil {
-					return err
-				}
-			}
-
-			savedCount++
 		}
+
+		// 2. Bulk delete old pkl_grade_details
+		if len(gradeIDsToClear) > 0 {
+			if err := tx.Where("pkl_grade_id IN ?", gradeIDsToClear).Delete(&models.PklGradeDetail{}).Error; err != nil {
+				return err
+			}
+		}
+
+		// 3. Bulk insert new pkl_grade_details
+		if len(allDetailsToInsert) > 0 {
+			if err := tx.CreateInBatches(allDetailsToInsert, 200).Error; err != nil {
+				return err
+			}
+		}
+
+		savedCount = len(gradesToSave)
 		return nil
 	})
 	if err != nil {
@@ -1548,7 +1626,7 @@ func (ctrl *PklController) ExportPklCertificateCSV(c *gin.Context) {
 
 	suffix := "Semua_Jurusan"
 	if jurusanFilter != "" {
-		suffix = jurusanFilter
+		suffix = utils.SanitizeFilename(jurusanFilter)
 	}
 	filename := fmt.Sprintf("Data_Sertifikat_PKL_%s.csv", suffix)
 	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
@@ -1641,6 +1719,56 @@ func (ctrl *PklController) GetPklReportRombels(c *gin.Context) {
 	})
 }
 
+// GetPklReportRombelStudents returns only students the caller is authorized to view in PKL reports
+// (all students for Admin/WaliKelas/K3; only supervised PKL students for Pembimbing PKL).
+func (ctrl *PklController) GetPklReportRombelStudents(c *gin.Context) {
+	db := config.DB
+	rombelID := c.Param("rombel_id")
+	sem, err := services.ResolveSemester(db, c.Query("semester_id"))
+	if err != nil {
+		utils.BadRequest(c, "Semester aktif tidak ditemukan")
+		return
+	}
+
+	var rombel models.Rombel
+	if err := db.First(&rombel, "id = ?", rombelID).Error; err != nil {
+		utils.NotFound(c, "Rombongan belajar tidak ditemukan")
+		return
+	}
+
+	userRole, _ := c.Get("user_role")
+	isAdmin := userRole == string(models.RoleAdmin)
+	userID, _ := c.Get("user_id")
+	userIDStr, _ := userID.(string)
+
+	k3Codes := utils.GetUserK3JurusanCodes(db, userIDStr)
+	hasFullRombelAccess := isAdmin || rombel.WaliKelasID == userIDStr || utils.RombelMatchesAnyJurusan(rombel.Name, k3Codes)
+
+	var students []models.Student
+	if hasFullRombelAccess {
+		db.Where("rombel_id = ? AND is_active = ?", rombelID, true).Order("name ASC").Find(&students)
+	} else {
+		var supervisedIDs []string
+		db.Table("pkl_group_members").
+			Joins("JOIN pkl_groups ON pkl_groups.id = pkl_group_members.pkl_group_id").
+			Joins("JOIN students ON students.id = pkl_group_members.student_id").
+			Where("pkl_groups.pembimbing_id = ? AND pkl_group_members.semester_id = ? AND students.rombel_id = ?", userIDStr, sem.ID, rombelID).
+			Pluck("pkl_group_members.student_id", &supervisedIDs)
+
+		if len(supervisedIDs) == 0 {
+			utils.Forbidden(c, "Akses ditolak: Anda tidak memiliki siswa bimbingan PKL di kelas ini")
+			return
+		}
+		db.Where("id IN ? AND is_active = ?", supervisedIDs, true).Order("name ASC").Find(&students)
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":   "success",
+		"rombel":   rombel,
+		"students": students,
+	})
+}
+
 func (ctrl *PklController) GetPklStudentReportPreview(c *gin.Context) {
 	db := config.DB
 	studentID := c.Param("student_id")
@@ -1713,9 +1841,7 @@ func (ctrl *PklController) GetPklStudentReportPDF(c *gin.Context) {
 		return
 	}
 
-	safeName := strings.ReplaceAll(strings.TrimSpace(data.Student.Name), " ", "_")
-	safeName = strings.ReplaceAll(safeName, "/", "-")
-	filename := fmt.Sprintf("Rapor_PKL_%s_%s.pdf", data.Student.Nisn, safeName)
+	filename := fmt.Sprintf("Rapor_PKL_%s_%s.pdf", utils.SanitizeFilename(data.Student.Nisn), utils.SanitizeFilename(data.Student.Name))
 
 	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
 	c.Data(http.StatusOK, "application/pdf", pdfBytes)
@@ -1730,12 +1856,21 @@ func (ctrl *PklController) GetPklRombelReportZip(c *gin.Context) {
 		return
 	}
 
-	zipBytes, zipName, err := ctrl.pklReportService.GeneratePklRombelZipWithContext(c.Request.Context(), db, rombelID, semesterID)
-	if err != nil {
-		utils.InternalError(c, "Gagal membuat arsip ZIP Rapor PKL: "+err.Error())
+	var rombel models.Rombel
+	if err := db.Select("id, name").First(&rombel, "id = ?", rombelID).Error; err != nil {
+		utils.NotFound(c, "Rombongan belajar tidak ditemukan")
 		return
 	}
 
-	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", zipName))
-	c.Data(http.StatusOK, "application/zip", zipBytes)
+	zipFilename := fmt.Sprintf("Rapor_PKL_%s.zip", utils.SanitizeFilename(rombel.Name))
+	c.Header("Content-Type", "application/zip")
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", zipFilename))
+	c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
+	c.Header("Pragma", "no-cache")
+	c.Header("Expires", "0")
+
+	if _, err := ctrl.pklReportService.StreamPklRombelZipWithContext(c.Request.Context(), db, rombelID, semesterID, c.Writer); err != nil {
+		_ = c.Error(err)
+		return
+	}
 }

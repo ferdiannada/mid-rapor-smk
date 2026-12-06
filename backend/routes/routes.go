@@ -27,7 +27,8 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 		"192.168.0.0/16",
 	})
 
-	// Apply CORS
+	// Apply Security Headers & CORS
+	router.Use(middleware.SecurityHeadersMiddleware())
 	router.Use(middleware.CORSMiddleware(cfg))
 
 	// Apply Traffic & Concurrency Rate Limiter (60 req/s, burst 100 per client IP)
@@ -69,10 +70,10 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 
 	v1 := router.Group("/api/v1")
 	{
-		// Public Auth
+		// Public Auth (dedicated stricter rate limit on login to prevent brute-force attacks)
 		authGroup := v1.Group("/auth")
 		{
-			authGroup.POST("/login", authCtrl.Login)
+			authGroup.POST("/login", middleware.RateLimitMiddleware(rate.Limit(0.5), 10), authCtrl.Login)
 		}
 
 		// Authenticated Routes
@@ -170,6 +171,7 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 
 				// Rapor PKL Terpisah (Preview, HTML, PDF, Batch ZIP)
 				pklGroup.GET("/reports/rombels", pklCtrl.GetPklReportRombels)
+				pklGroup.GET("/reports/rombel/:rombel_id/students", pklCtrl.GetPklReportRombelStudents)
 				pklGroup.GET("/reports/:student_id/preview", pklCtrl.GetPklStudentReportPreview)
 				pklGroup.GET("/reports/:student_id/html", pklCtrl.GetPklStudentReportHTML)
 				pklGroup.GET("/reports/:student_id/pdf", pklCtrl.GetPklStudentReportPDF)

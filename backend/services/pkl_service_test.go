@@ -2,6 +2,7 @@ package services
 
 import (
 	"strings"
+	"sync"
 	"testing"
 
 	"rapor-smk-backend/models"
@@ -108,4 +109,38 @@ func TestGeneratePklReportHTMLAndCertificateCSV(t *testing.T) {
 			t.Errorf("expected certificate CSV to contain %q", want)
 		}
 	}
+}
+
+func TestConcurrentPrecompiledTemplates(t *testing.T) {
+	reportSvc := NewReportService()
+	pklReportSvc := NewPklReportService()
+	var wg sync.WaitGroup
+
+	for i := 0; i < 25; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			html, err := reportSvc.GenerateReportHTML(&StudentReportData{
+				SekolahNama: "SMKS AL AZHAR SEMPU",
+				Semester:    "5 (Ganjil)",
+				Student:     models.Student{Name: "Siswa Test", Nis: "1001", Nisn: "2002"},
+			})
+			if err != nil || !strings.Contains(html, "1001 / 2002") {
+				t.Errorf("concurrent GenerateReportHTML failed: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			html, err := pklReportSvc.GeneratePklReportHTML(&PklStudentReportData{
+				SekolahNama: "SMKS AL AZHAR SEMPU",
+				Semester:    "5 (Ganjil)",
+				NilaiAkhir:  88,
+				Student:     models.Student{Name: "Siswa PKL", Nis: "1002", Nisn: "2003"},
+			})
+			if err != nil || !strings.Contains(html, "1002 / 2003") {
+				t.Errorf("concurrent GeneratePklReportHTML failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -504,7 +504,7 @@ export const SchoolSettings: React.FC = () => {
                   <input
                     ref={fileInputKiriRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                    accept="image/png,image/jpeg,image/webp"
                     onChange={(e) => handleFileUpload(e, 'kiri')}
                     className="hidden"
                     id="upload-logo-kiri"
@@ -517,7 +517,7 @@ export const SchoolSettings: React.FC = () => {
                     {isUploadingLogoKiri ? 'Memproses...' : logoKiri ? 'Ganti Logo Kiri' : 'Unggah Logo Kiri'}
                   </label>
                   <p className="text-[10.5px] text-m3-on-surface-variant">
-                    Format PNG transparan, JPG, SVG, atau WEBP. Maks. 2 MB.
+                    Format PNG transparan, JPG, atau WEBP. Maks. 2 MB.
                   </p>
                 </div>
               </div>
@@ -563,7 +563,7 @@ export const SchoolSettings: React.FC = () => {
                   <input
                     ref={fileInputKananRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                    accept="image/png,image/jpeg,image/webp"
                     onChange={(e) => handleFileUpload(e, 'kanan')}
                     className="hidden"
                     id="upload-logo-kanan"

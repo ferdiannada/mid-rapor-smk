@@ -52,28 +52,30 @@ export const PklGradeInput: React.FC = () => {
     loadMyGroups();
   }, [loadMyGroups]);
 
-  const loadGradeSheet = useCallback(async (groupId: string) => {
-    if (!groupId) return;
-    setIsLoadingSheet(true);
-    setErrorMsg(null);
-    try {
-      const res = await pklService.getGroupGrades(groupId);
-      setActiveGroup(res.group);
-      setTps(res.learning_objectives || []);
-      setRows(res.students || []);
-      setHasUnsaved(false);
-    } catch (err: any) {
-      setErrorMsg(err.message || 'Gagal memuat lembar penilaian PKL');
-    } finally {
-      setIsLoadingSheet(false);
-    }
-  }, []);
-
   useEffect(() => {
-    if (selectedGroupId) {
-      loadGradeSheet(selectedGroupId);
-    }
-  }, [selectedGroupId, loadGradeSheet]);
+    if (!selectedGroupId) return;
+    let cancelled = false;
+    const run = async () => {
+      setIsLoadingSheet(true);
+      setErrorMsg(null);
+      try {
+        const res = await pklService.getGroupGrades(selectedGroupId);
+        if (cancelled) return;
+        setActiveGroup(res.group);
+        setTps(res.learning_objectives || []);
+        setRows(res.students || []);
+        setHasUnsaved(false);
+      } catch (err: any) {
+        if (!cancelled) setErrorMsg(err.message || 'Gagal memuat lembar penilaian PKL');
+      } finally {
+        if (!cancelled) setIsLoadingSheet(false);
+      }
+    };
+    run();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedGroupId]);
 
   const updateRowField = (
     studentId: string,

@@ -122,10 +122,12 @@ export const Reports: React.FC = () => {
   // 2. Load Students when Rombel changes
   useEffect(() => {
     if (!selectedRombelId) return;
+    let cancelled = false;
 
     const fetchStudents = async () => {
       try {
         const res = await masterService.getRombelStudents(selectedRombelId);
+        if (cancelled) return;
         const stList = res.students || [];
         setStudents(stList);
 
@@ -136,11 +138,14 @@ export const Reports: React.FC = () => {
           setReportData(null);
         }
       } catch (err: any) {
-        setError(err.message || 'Gagal memuat siswa rombel');
+        if (!cancelled) setError(err.message || 'Gagal memuat siswa rombel');
       }
     };
 
     fetchStudents();
+    return () => {
+      cancelled = true;
+    };
   }, [selectedRombelId]);
 
   // 3. Load Student Report Preview when Student changes
@@ -149,21 +154,25 @@ export const Reports: React.FC = () => {
       setReportData(null);
       return;
     }
+    let cancelled = false;
 
     const fetchReport = async () => {
       try {
         setLoadingReport(true);
         setError(null);
         const res = await reportService.getStudentReportPreview(selectedStudentId);
-        setReportData(res.report);
+        if (!cancelled) setReportData(res.report);
       } catch (err: any) {
-        setError(err.message || 'Gagal memuat preview rapor');
+        if (!cancelled) setError(err.message || 'Gagal memuat preview rapor');
       } finally {
-        setLoadingReport(false);
+        if (!cancelled) setLoadingReport(false);
       }
     };
 
     fetchReport();
+    return () => {
+      cancelled = true;
+    };
   }, [selectedStudentId]);
 
   // 4. Load Grade Progress for monitoring

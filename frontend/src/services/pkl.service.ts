@@ -9,6 +9,7 @@ import {
   PklMonitoringResponse,
   PklStudentReportData,
   Rombel,
+  Student,
   User,
 } from '../types';
 
@@ -193,6 +194,11 @@ export const pklService = {
   async getReportRombels(semesterId?: string): Promise<{ rombels: Rombel[] }> {
     const query = semesterId ? `?semester_id=${encodeURIComponent(semesterId)}` : '';
     return api.get(`/pkl/reports/rombels${query}`);
+  },
+
+  async getReportRombelStudents(rombelId: string, semesterId?: string): Promise<{ students: Student[] }> {
+    const query = semesterId ? `?semester_id=${encodeURIComponent(semesterId)}` : '';
+    return api.get(`/pkl/reports/rombel/${rombelId}/students${query}`);
   },
 
   async getStudentReportPreview(studentId: string, semesterId?: string): Promise<{ report: PklStudentReportData }> {

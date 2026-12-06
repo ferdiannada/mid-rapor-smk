@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/utils"
 )
 
 type SchoolController struct{}
@@ -86,7 +87,31 @@ func (ctrl *SchoolController) UpdateProfile(c *gin.Context) {
 	input.NPSN = npsn
 	input.SemesterFormat = models.NormalizeSemesterFormat(input.SemesterFormat)
 
-	currentUserID, _ := c.Get("userID")
+	// Validate logo URLs to block XSS, SVG scripts, and headless Chrome file:// SSRF
+	if strings.TrimSpace(input.LogoKiri) != "" {
+		cleanLogo := utils.SanitizeLogoURL(input.LogoKiri)
+		if cleanLogo == "" {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": "Format URL logo kiri tidak valid. Gunakan gambar PNG, JPEG, atau WEBP.",
+			})
+			return
+		}
+		input.LogoKiri = cleanLogo
+	}
+	if strings.TrimSpace(input.LogoKanan) != "" {
+		cleanLogo := utils.SanitizeLogoURL(input.LogoKanan)
+		if cleanLogo == "" {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": "Format URL logo kanan tidak valid. Gunakan gambar PNG, JPEG, atau WEBP.",
+			})
+			return
+		}
+		input.LogoKanan = cleanLogo
+	}
+
+	currentUserID, _ := c.Get("user_id")
 	currentUserIDStr, _ := currentUserID.(string)
 
 	var existing models.SchoolProfile
@@ -158,7 +183,8 @@ func (ctrl *SchoolController) UploadLogo(c *gin.Context) {
 	}
 	defer file.Close()
 
-	fileBytes, err := io.ReadAll(file)
+	const maxLogoBytes = 2 * 1024 * 1024
+	fileBytes, err := io.ReadAll(io.LimitReader(file, maxLogoBytes+1))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
@@ -166,23 +192,26 @@ func (ctrl *SchoolController) UploadLogo(c *gin.Context) {
 		})
 		return
 	}
-
-	mimeType := http.DetectContentType(fileBytes)
-	allowedMimes := map[string]bool{
-		"image/png":               true,
-		"image/jpeg":              true,
-		"image/jpg":               true,
-		"image/webp":              true,
-		"image/svg+xml":           true,
-		"text/xml; charset=utf-8": true,
-	}
-
-	if strings.HasSuffix(strings.ToLower(fileHeader.Filename), ".svg") {
-		mimeType = "image/svg+xml"
-	} else if !allowedMimes[mimeType] {
+	if len(fileBytes) > maxLogoBytes {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"status":  "error",
-			"message": fmt.Sprintf("Format file tidak didukung (%s). Gunakan PNG, JPEG, WEBP, atau SVG.", mimeType),
+			"message": "Ukuran file logo maksimal 2 MB",
+		})
+		return
+	}
+
+	// Strictly detect real raster image MIME via magic bytes (blocks SVG/HTML XSS payloads)
+	mimeType := http.DetectContentType(fileBytes)
+	allowedMimes := map[string]bool{
+		"image/png":  true,
+		"image/jpeg": true,
+		"image/webp": true,
+	}
+
+	if !allowedMimes[mimeType] {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": fmt.Sprintf("Format file tidak didukung (%s). Gunakan gambar PNG, JPEG, atau WEBP.", mimeType),
 		})
 		return
 	}

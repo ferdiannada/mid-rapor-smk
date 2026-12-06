@@ -6,12 +6,14 @@ import (
 	"context"
 	"fmt"
 	"html/template"
+	"io"
 	"strings"
 	"sync"
 	"time"
 
 	"gorm.io/gorm"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/utils"
 )
 
 // PklStudentReportData holds all fields for the standalone PKL Report (Rapor PKL).
@@ -266,9 +268,15 @@ func (s *PklReportService) assemblePklReportData(
 	return data
 }
 
-// GeneratePklReportHTML renders the standalone PKL Report (Rapor PKL) matching the official SMK PKL layout.
-func (s *PklReportService) GeneratePklReportHTML(data *PklStudentReportData) (string, error) {
-	htmlTmpl := `<!DOCTYPE html>
+var (
+	parsedPklReportTmpl     *template.Template
+	parsedPklReportTmplErr  error
+	parsedPklReportTmplOnce sync.Once
+)
+
+func getCompiledPklReportTemplate() (*template.Template, error) {
+	parsedPklReportTmplOnce.Do(func() {
+		htmlTmpl := `<!DOCTYPE html>
 <html lang="id">
 <head>
   <meta charset="UTF-8">
@@ -604,6 +612,15 @@ func (s *PklReportService) GeneratePklReportHTML(data *PklStudentReportData) (st
 			return clean
 		},
 	}).Parse(htmlTmpl)
+		parsedPklReportTmpl = tmpl
+		parsedPklReportTmplErr = err
+	})
+	return parsedPklReportTmpl, parsedPklReportTmplErr
+}
+
+// GeneratePklReportHTML renders the standalone PKL Report (Rapor PKL) matching the official SMK PKL layout.
+func (s *PklReportService) GeneratePklReportHTML(data *PklStudentReportData) (string, error) {
+	tmpl, err := getCompiledPklReportTemplate()
 	if err != nil {
 		return "", err
 	}
@@ -619,23 +636,25 @@ func (s *PklReportService) GeneratePklPDFWithContext(ctx context.Context, htmlCo
 	return s.reportService.GeneratePDFWithContext(ctx, htmlContent)
 }
 
-func (s *PklReportService) GeneratePklRombelZipWithContext(ctx context.Context, db *gorm.DB, rombelID string, semesterID string) ([]byte, string, error) {
+// StreamPklRombelZipWithContext streams each rendered PKL PDF directly into out (e.g. HTTP ResponseWriter)
+// so server RAM remains bounded (~3 MB) instead of buffering all student PDFs and the full ZIP in memory.
+func (s *PklReportService) StreamPklRombelZipWithContext(ctx context.Context, db *gorm.DB, rombelID string, semesterID string, out io.Writer) (string, error) {
 	sem, err := ResolveSemester(db, semesterID)
 	if err != nil {
-		return nil, "", fmt.Errorf("semester tidak ditemukan: %w", err)
+		return "", fmt.Errorf("semester tidak ditemukan: %w", err)
 	}
 
 	var rombel models.Rombel
 	if err := db.Preload("WaliKelas").First(&rombel, "id = ?", rombelID).Error; err != nil {
-		return nil, "", fmt.Errorf("rombel tidak ditemukan: %w", err)
+		return "", fmt.Errorf("rombel tidak ditemukan: %w", err)
 	}
 
 	var students []models.Student
 	if err := db.Where("rombel_id = ?", rombelID).Order("name ASC").Find(&students).Error; err != nil {
-		return nil, "", err
+		return "", err
 	}
 	if len(students) == 0 {
-		return nil, "", fmt.Errorf("tidak ada siswa di rombel ini")
+		return "", fmt.Errorf("tidak ada siswa di rombel ini")
 	}
 
 	var schoolProfile models.SchoolProfile
@@ -697,11 +716,14 @@ func (s *PklReportService) GeneratePklRombelZipWithContext(ctx context.Context, 
 		err      error
 	}
 
-	results := make([]pdfResult, len(students))
+	resultsChan := make(chan pdfResult, 3)
 	var wg sync.WaitGroup
 	workerSem := make(chan struct{}, 3)
 
 	for i, st := range students {
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 		go func(idx int, student models.Student) {
 			defer wg.Done()
@@ -709,7 +731,7 @@ func (s *PklReportService) GeneratePklRombelZipWithContext(ctx context.Context, 
 			case workerSem <- struct{}{}:
 				defer func() { <-workerSem }()
 			case <-ctx.Done():
-				results[idx] = pdfResult{err: ctx.Err()}
+				resultsChan <- pdfResult{err: ctx.Err()}
 				return
 			}
 
@@ -737,47 +759,47 @@ func (s *PklReportService) GeneratePklRombelZipWithContext(ctx context.Context, 
 
 			htmlStr, err := s.GeneratePklReportHTML(reportData)
 			if err != nil {
-				results[idx] = pdfResult{err: err}
+				resultsChan <- pdfResult{err: err}
 				return
 			}
 
 			pdfBytes, err := s.GeneratePklPDFWithContext(ctx, htmlStr)
 			if err != nil {
-				results[idx] = pdfResult{err: err}
+				resultsChan <- pdfResult{err: err}
 				return
 			}
 
-			safeName := strings.ReplaceAll(strings.TrimSpace(student.Name), " ", "_")
-			safeName = strings.ReplaceAll(safeName, "/", "-")
-			results[idx] = pdfResult{
-				filename: fmt.Sprintf("%02d_Rapor_PKL_%s_%s.pdf", idx+1, student.Nisn, safeName),
+			resultsChan <- pdfResult{
+				filename: fmt.Sprintf("%02d_Rapor_PKL_%s_%s.pdf", idx+1, utils.SanitizeFilename(student.Nisn), utils.SanitizeFilename(student.Name)),
 				data:     pdfBytes,
 			}
 		}(i, st)
 	}
-	wg.Wait()
 
-	var zipBuf bytes.Buffer
-	zw := zip.NewWriter(&zipBuf)
-	for _, r := range results {
-		if r.err != nil {
-			_ = zw.Close()
-			return nil, "", r.err
+	zw := zip.NewWriter(out)
+	doneConsumer := make(chan struct{})
+	go func() {
+		defer close(doneConsumer)
+		for r := range resultsChan {
+			if r.err == nil && len(r.data) > 0 {
+				if f, err := zw.Create(r.filename); err == nil {
+					_, _ = f.Write(r.data)
+				}
+			}
 		}
-		f, err := zw.Create(r.filename)
-		if err != nil {
-			_ = zw.Close()
-			return nil, "", err
-		}
-		if _, err := f.Write(r.data); err != nil {
-			_ = zw.Close()
-			return nil, "", err
-		}
+	}()
+
+	wg.Wait()
+	close(resultsChan)
+	<-doneConsumer
+
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("proses pembuatan zip Rapor PKL dibatalkan: %w", err)
 	}
 	if err := zw.Close(); err != nil {
-		return nil, "", err
+		return "", err
 	}
 
-	zipName := fmt.Sprintf("Rapor_PKL_%s.zip", strings.ReplaceAll(strings.TrimSpace(rombel.Name), " ", "_"))
-	return zipBuf.Bytes(), zipName, nil
+	zipName := fmt.Sprintf("Rapor_PKL_%s.zip", utils.SanitizeFilename(rombel.Name))
+	return zipName, nil
 }

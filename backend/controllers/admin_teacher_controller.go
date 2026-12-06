@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 	"rapor-smk-backend/config"
+	"rapor-smk-backend/middleware"
 	"rapor-smk-backend/models"
 )
 
@@ -249,14 +250,44 @@ func (ctrl *AdminMasterController) UpdateTeacher(c *gin.Context) {
 		return
 	}
 
+	currentUserID, _ := c.Get("user_id")
+	if currentUserID == teacherID {
+		if input.IsActive != nil && !*input.IsActive {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Anda tidak dapat menonaktifkan akun sendiri"})
+			return
+		}
+		if input.Role != "" && input.Role != string(models.RoleAdmin) {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Anda tidak dapat menurunkan peran admin milik sendiri"})
+			return
+		}
+	}
+
 	if strings.TrimSpace(input.Name) != "" {
 		user.Name = strings.TrimSpace(input.Name)
 	}
 	if strings.TrimSpace(input.NipNik) != "" {
-		user.NipNik = strings.TrimSpace(input.NipNik)
+		newNip := strings.TrimSpace(input.NipNik)
+		if newNip != user.NipNik {
+			var dupNip int64
+			db.Model(&models.User{}).Where("id != ? AND nip_nik = ?", user.ID, newNip).Count(&dupNip)
+			if dupNip > 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "NIP/NIK sudah digunakan oleh akun lain"})
+				return
+			}
+			user.NipNik = newNip
+		}
 	}
 	if strings.TrimSpace(input.Email) != "" {
-		user.Email = strings.TrimSpace(input.Email)
+		newEmail := strings.TrimSpace(input.Email)
+		if !strings.EqualFold(newEmail, user.Email) {
+			var dupEmail int64
+			db.Model(&models.User{}).Where("id != ? AND LOWER(email) = LOWER(?)", user.ID, newEmail).Count(&dupEmail)
+			if dupEmail > 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Email sudah digunakan oleh akun lain"})
+				return
+			}
+			user.Email = newEmail
+		}
 	}
 	if input.Phone != "" {
 		user.Phone = strings.TrimSpace(input.Phone)
@@ -279,6 +310,8 @@ func (ctrl *AdminMasterController) UpdateTeacher(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan perubahan guru: " + err.Error()})
 		return
 	}
+
+	middleware.InvalidateUserAuthCache(user.ID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -327,6 +360,8 @@ func (ctrl *AdminMasterController) ResetTeacherPassword(c *gin.Context) {
 		return
 	}
 
+	middleware.InvalidateUserAuthCache(user.ID)
+
 	c.JSON(http.StatusOK, gin.H{
 		"status":       "success",
 		"message":      fmt.Sprintf("Kata sandi akun %s berhasil direset ke: '%s'", user.Name, newPass),
@@ -359,6 +394,8 @@ func (ctrl *AdminMasterController) DeleteTeacher(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menonaktifkan guru: " + err.Error()})
 		return
 	}
+
+	middleware.InvalidateUserAuthCache(user.ID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",

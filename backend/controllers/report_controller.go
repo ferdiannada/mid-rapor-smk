@@ -114,7 +114,7 @@ func (ctrl *ReportController) GetStudentReportPDF(c *gin.Context) {
 		return
 	}
 
-	fileName := fmt.Sprintf("Rapor_Mid_%s_%s.pdf", data.Student.Nisn, data.Student.Name)
+	fileName := fmt.Sprintf("Rapor_Mid_%s_%s.pdf", utils.SanitizeFilename(data.Student.Nisn), utils.SanitizeFilename(data.Student.Name))
 	c.Header("Content-Type", "application/pdf")
 	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", fileName))
 	c.Header("Content-Length", fmt.Sprintf("%d", len(pdfBytes)))
@@ -138,7 +138,7 @@ func (ctrl *ReportController) GetRombelReportZip(c *gin.Context) {
 		return
 	}
 
-	zipFilename := fmt.Sprintf("Rapor_Mid_%s.zip", rombel.Name)
+	zipFilename := fmt.Sprintf("Rapor_Mid_%s.zip", utils.SanitizeFilename(rombel.Name))
 	c.Header("Content-Type", "application/zip")
 	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", zipFilename))
 	c.Header("Cache-Control", "no-cache, no-store, must-revalidate")

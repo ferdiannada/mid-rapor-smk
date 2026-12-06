@@ -9,10 +9,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 	"rapor-smk-backend/models"
 	"rapor-smk-backend/utils"
 )
+
+var pklSeedSF singleflight.Group
 
 type PklService struct{}
 
@@ -69,6 +72,7 @@ func DefaultPklLearningObjectivesTemplate(jurusanKode string) []models.PklLearni
 }
 
 // EnsureDefaultPklTPs seeds the 4 standard Kurikulum Merdeka PKL TPs for a jurusan if none exist yet.
+// Protected by singleflight + PostgreSQL transaction-level advisory lock to prevent duplicate seeding under concurrent requests.
 func (s *PklService) EnsureDefaultPklTPs(db *gorm.DB, jurusanKode string) ([]models.PklLearningObjective, error) {
 	kode := utils.NormalizeJurusanKode(jurusanKode)
 	var existing []models.PklLearningObjective
@@ -79,11 +83,33 @@ func (s *PklService) EnsureDefaultPklTPs(db *gorm.DB, jurusanKode string) ([]mod
 		return existing, nil
 	}
 
-	defaults := DefaultPklLearningObjectivesTemplate(kode)
-	if err := db.Create(&defaults).Error; err != nil {
+	v, err, _ := pklSeedSF.Do(kode, func() (interface{}, error) {
+		var result []models.PklLearningObjective
+		txErr := db.Transaction(func(tx *gorm.DB) error {
+			if tx.Dialector.Name() == "postgres" {
+				if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "pkl_tp_seed:"+kode).Error; err != nil {
+					return err
+				}
+			}
+			if err := tx.Where("jurusan_kode = ?", kode).Order("urutan ASC, kode_tp ASC").Find(&result).Error; err != nil {
+				return err
+			}
+			if len(result) > 0 {
+				return nil
+			}
+			defaults := DefaultPklLearningObjectivesTemplate(kode)
+			if err := tx.Create(&defaults).Error; err != nil {
+				return err
+			}
+			result = defaults
+			return nil
+		})
+		return result, txErr
+	})
+	if err != nil {
 		return nil, err
 	}
-	return defaults, nil
+	return v.([]models.PklLearningObjective), nil
 }
 
 // ExtractAvailableJurusanCodes discovers unique jurusan codes from rombels.
@@ -344,21 +370,21 @@ func (s *PklService) ExportCertificateCSV(rows []CertificateExportRow) ([]byte, 
 		}
 		record := []string{
 			fmt.Sprintf("%d", r.No),
-			r.Nis,
-			r.Nisn,
-			r.StudentName,
-			r.Kelas,
-			r.JurusanKode,
-			r.DudikaNama,
-			r.DudikaAlamat,
-			r.DudikaPimpinan,
-			r.TutorNama,
-			r.TutorJabatan,
-			r.PembimbingNama,
-			r.TanggalMulai,
-			r.TanggalSelesai,
+			utils.SanitizeCSVCell(r.Nis),
+			utils.SanitizeCSVCell(r.Nisn),
+			utils.SanitizeCSVCell(r.StudentName),
+			utils.SanitizeCSVCell(r.Kelas),
+			utils.SanitizeCSVCell(r.JurusanKode),
+			utils.SanitizeCSVCell(r.DudikaNama),
+			utils.SanitizeCSVCell(r.DudikaAlamat),
+			utils.SanitizeCSVCell(r.DudikaPimpinan),
+			utils.SanitizeCSVCell(r.TutorNama),
+			utils.SanitizeCSVCell(r.TutorJabatan),
+			utils.SanitizeCSVCell(r.PembimbingNama),
+			utils.SanitizeCSVCell(r.TanggalMulai),
+			utils.SanitizeCSVCell(r.TanggalSelesai),
 			nilaiStr,
-			r.DeskripsiCapaian,
+			utils.SanitizeCSVCell(r.DeskripsiCapaian),
 		}
 		if err := writer.Write(record); err != nil {
 			return nil, err

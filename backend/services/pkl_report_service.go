@@ -216,7 +216,7 @@ func (s *PklReportService) assemblePklReportData(
 	bulanIndo := []string{"", "Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"}
 	tanggalCetak := fmt.Sprintf("%d %s %d", now.Day(), bulanIndo[now.Month()], now.Year())
 	if hasSchoolProfile {
-		if sem.JenisRapor == "akhir" && schoolProfile.TanggalRaporPAS != "" {
+		if sem.IsFinal() && schoolProfile.TanggalRaporPAS != "" {
 			tanggalCetak = schoolProfile.TanggalRaporPAS
 		} else if schoolProfile.TanggalRaporPTS != "" {
 			tanggalCetak = schoolProfile.TanggalRaporPTS

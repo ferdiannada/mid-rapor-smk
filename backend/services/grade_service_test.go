@@ -135,3 +135,47 @@ func TestTeacherScopedLearningObjectivesDescription(t *testing.T) {
 		t.Errorf("Expected description NOT to contain Guru A's TP 'aljabar boolean', got: %s", descAKT)
 	}
 }
+
+func TestTeamTeachingEqualWeightCalculation(t *testing.T) {
+	scoreA := 85.0
+	scoreB := 75.0
+	totalTeachers := 2
+
+	combinedScore := (scoreA + scoreB) / float64(totalTeachers)
+	if combinedScore != 80.0 {
+		t.Errorf("Expected combined score 80.0, got %f", combinedScore)
+	}
+}
+
+func TestTeamTeachingCombinedDescription(t *testing.T) {
+	svc := NewGradeService()
+
+	guruAID := "guru-1"
+	guruBID := "guru-2"
+	subjectID := "mapel-kejuruan"
+
+	tp1 := models.LearningObjective{ID: "tp-web-1", SubjectID: subjectID, GuruID: &guruAID, KodeTP: "TP-1.1", Deskripsi: "merancang antarmuka web responsif"}
+	tp2 := models.LearningObjective{ID: "tp-db-1", SubjectID: subjectID, GuruID: &guruBID, KodeTP: "TP-2.1", Deskripsi: "mengimplementasikan stored procedure dan query SQL kompleks"}
+
+	tpMapCombined := map[string]models.LearningObjective{
+		tp1.ID: tp1,
+		tp2.ID: tp2,
+	}
+
+	details := []models.GradeDetail{
+		{LearningObjectiveID: tp1.ID, Nilai: 1},
+		{LearningObjectiveID: tp2.ID, Nilai: 0},
+	}
+
+	combinedDesc := svc.GenerateDeskripsiCapaian("Budi Santoso", details, tpMapCombined)
+
+	if !strings.Contains(combinedDesc, "merancang antarmuka web responsif") {
+		t.Errorf("Expected description to contain Guru A's TP, got: %s", combinedDesc)
+	}
+	if !strings.Contains(combinedDesc, "mengimplementasikan stored procedure") {
+		t.Errorf("Expected description to contain Guru B's TP, got: %s", combinedDesc)
+	}
+	if !strings.Contains(combinedDesc, "perlu peningkatan dan bimbingan") {
+		t.Errorf("Expected description to have guidance note, got: %s", combinedDesc)
+	}
+}

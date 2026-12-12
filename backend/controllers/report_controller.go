@@ -23,6 +23,30 @@ func NewReportController() *ReportController {
 	}
 }
 
+// GetStudentTranscript returns the chronological multi-semester academic history (Semesters 1-6) for a student.
+func (ctrl *ReportController) GetStudentTranscript(c *gin.Context) {
+	studentID := c.Param("student_id")
+	db := config.DB.WithContext(c.Request.Context())
+
+	if !utils.VerifyStudentReportAccess(db, c, studentID) {
+		return
+	}
+
+	data, err := ctrl.reportService.GetStudentTranscript(db, studentID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": err.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":     "success",
+		"transcript": data,
+	})
+}
+
 // GetStudentReportPreview returns JSON payload of the entire student report
 func (ctrl *ReportController) GetStudentReportPreview(c *gin.Context) {
 	studentID := c.Param("student_id")
@@ -64,7 +88,7 @@ func (ctrl *ReportController) GetStudentReportHTML(c *gin.Context) {
 		return
 	}
 
-	htmlContent, err := ctrl.reportService.GenerateReportHTML(data)
+	htmlContent, err := ctrl.reportService.GenerateReportHTMLWithOptions(data, c.DefaultQuery("density", "standard"))
 	if err != nil {
 		c.String(http.StatusInternalServerError, "Gagal membuat template HTML: %s", err.Error())
 		return
@@ -93,7 +117,7 @@ func (ctrl *ReportController) GetStudentReportPDF(c *gin.Context) {
 		return
 	}
 
-	htmlContent, err := ctrl.reportService.GenerateReportHTML(data)
+	htmlContent, err := ctrl.reportService.GenerateReportHTMLWithOptions(data, c.DefaultQuery("density", "standard"))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
@@ -111,7 +135,11 @@ func (ctrl *ReportController) GetStudentReportPDF(c *gin.Context) {
 		return
 	}
 
-	fileName := fmt.Sprintf("Rapor_Mid_%s_%s.pdf", utils.SanitizeFilename(data.Student.Nisn), utils.SanitizeFilename(data.Student.Name))
+	prefix := "Rapor_STS"
+	if data.JenisRaporCode == "final" {
+		prefix = "Rapor_SAS"
+	}
+	fileName := fmt.Sprintf("%s_%s_%s.pdf", prefix, utils.SanitizeFilename(data.Student.Nisn), utils.SanitizeFilename(data.Student.Name))
 	c.Header("Content-Type", "application/pdf")
 	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", fileName))
 	c.Header("Content-Length", fmt.Sprintf("%d", len(pdfBytes)))
@@ -159,14 +187,15 @@ func (ctrl *ReportController) GetRombelReportZip(c *gin.Context) {
 	c.Header("Expires", "0")
 
 	streamWriter := utils.NewStreamingDeadlineWriter(c.Writer, 3*time.Minute)
-	_, err = ctrl.reportService.StreamRombelZipWithContext(c.Request.Context(), db, rombelID, sem.ID, streamWriter)
+	density := c.DefaultQuery("density", "standard")
+	_, err = ctrl.reportService.StreamRombelZipWithContextAndDensity(c.Request.Context(), db, rombelID, sem.ID, streamWriter, density)
 	if err != nil {
 		_ = c.Error(err)
 		return
 	}
 }
 
-// GetGradeProgress returns real-time completion tracking per subject & rombel
+// GetGradeProgress returns role-scoped completion tracking per subject and rombel.
 func (ctrl *ReportController) GetGradeProgress(c *gin.Context) {
 	semesterID := c.Query("semester_id")
 	ctx := c.Request.Context()
@@ -183,7 +212,7 @@ func (ctrl *ReportController) GetGradeProgress(c *gin.Context) {
 	}
 
 	cacheKey := utils.CacheKeyGradeProgress(sem.ID)
-	progress, cached, err := utils.CacheGetOrLoadCtx(ctx, cacheKey, 2*time.Minute, func(loadCtx context.Context) ([]services.GradeProgressItem, error) {
+	allProgress, cached, err := utils.CacheGetOrLoadCtx(ctx, cacheKey, 2*time.Minute, func(loadCtx context.Context) ([]services.GradeProgressItem, error) {
 		return ctrl.reportService.GetGradeProgress(config.DB.WithContext(loadCtx), sem.ID)
 	})
 	if err != nil {
@@ -194,9 +223,48 @@ func (ctrl *ReportController) GetGradeProgress(c *gin.Context) {
 		return
 	}
 
+	userRoleVal, _ := c.Get("user_role")
+	userRoleStr, _ := userRoleVal.(string)
+	userIDVal, _ := c.Get("user_id")
+	userIDStr, _ := userIDVal.(string)
+
+	var waliRombelIDs []string
+	if userRoleStr != string(models.RoleAdmin) && userIDStr != "" {
+		if err := db.Model(&models.Rombel{}).
+			Where("wali_kelas_id = ? AND is_ekskul = ?", userIDStr, false).
+			Pluck("id", &waliRombelIDs).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"status":  "error",
+				"message": "Gagal memuat data kelas perwalian: " + err.Error(),
+			})
+			return
+		}
+	}
+
+	scoped := services.FilterGradeProgressForUser(allProgress, userRoleStr, userIDStr, waliRombelIDs)
+	if userRoleStr != string(models.RoleAdmin) && userIDStr != "" && len(scoped.MyProgress) > 0 {
+		scoped.MyProgress = services.EnrichTeamTeachingPersonalProgress(db, sem.ID, userIDStr, scoped.MyProgress)
+		myByKey := make(map[string]services.GradeProgressItem)
+		for _, item := range scoped.MyProgress {
+			if item.IsTeamTeaching {
+				myByKey[item.RombelID+"_"+item.SubjectID] = item
+			}
+		}
+		if len(myByKey) > 0 {
+			for i := range scoped.Progress {
+				if enriched, ok := myByKey[scoped.Progress[i].RombelID+"_"+scoped.Progress[i].SubjectID]; ok {
+					scoped.Progress[i] = enriched
+				}
+			}
+		}
+	}
+
 	resp := gin.H{
-		"status":   "success",
-		"progress": progress,
+		"status":        "success",
+		"scope":         scoped.Scope,
+		"progress":      scoped.Progress,
+		"my_progress":   scoped.MyProgress,
+		"wali_progress": scoped.WaliProgress,
 	}
 	if cached {
 		resp["cached"] = true

@@ -119,6 +119,59 @@ func TestGenerateReportHTMLWithSchoolProfile(t *testing.T) {
 	}
 }
 
+func TestGenerateReportHTMLMultiPageRules(t *testing.T) {
+	svc := NewReportService()
+
+	reportData := &StudentReportData{
+		SekolahNama:  "SMK Negeri 1 Banyuwangi",
+		TahunAjaran:  "2024/2025",
+		Semester:     "1 (Ganjil)",
+		JenisRapor:   "Laporan Hasil Penilaian Tengah Semester (PTS / STS)",
+		Fase:         "Fase F",
+		Kelas:        "XI RPL 1",
+		Student:      models.Student{Name: "Budi Pratama", Nisn: "0012345678"},
+		TanggalCetak: "20 Oktober 2024",
+		KotaSekolah:  "Banyuwangi",
+	}
+
+	htmlStandard, err := svc.GenerateReportHTMLWithOptions(reportData, "standard")
+	if err != nil {
+		t.Fatalf("GenerateReportHTMLWithOptions standard failed: %v", err)
+	}
+
+	requiredRules := []string{
+		"table-header-group",
+		"page-break-inside: avoid",
+		"page-break-after: avoid",
+		"tr.group-header-row",
+		"keep-together",
+		"@bottom-right",
+		"@bottom-left",
+		"@top-right",
+		"@page :first",
+		"A. Capaian Hasil Belajar",
+	}
+
+	for _, rule := range requiredRules {
+		if !containsString(htmlStandard, rule) {
+			t.Errorf("Expected standard HTML to contain multi-page rule %q, but was missing", rule)
+		}
+	}
+
+	if !containsString(htmlStandard, "Budi Pratama • XI RPL 1") {
+		t.Errorf("Expected footer to contain 'Budi Pratama • XI RPL 1'")
+	}
+	if containsString(htmlStandard, "Nama: Budi Pratama") {
+		t.Errorf("Expected header not to contain 'Nama: Budi Pratama'")
+	}
+	if containsString(htmlStandard, "• Rapor Mid Semester") {
+		t.Errorf("Expected footer not to contain '• Rapor Mid Semester'")
+	}
+	if !containsString(htmlStandard, "<title></title>") {
+		t.Errorf("Expected empty title tag to prevent browser header titles")
+	}
+}
+
 func TestGroupGradesByKelompokWithPreloadedGroups(t *testing.T) {
 	customGroups := []models.SubjectGroup{
 		{Kode: "MUATAN_KHUSUS", Nama: "Kelompok Kejuruan Khusus", Urutan: 1},
@@ -241,6 +294,126 @@ func TestGenerateReportHTMLNisNisnAndTieredSemester(t *testing.T) {
 			t.Errorf("Expected HTML to contain %q", want)
 		}
 	}
+}
+
+func TestGenerateReportHTMLFinalSemesterHeader(t *testing.T) {
+	svc := NewReportService()
+	reportData := &StudentReportData{
+		SekolahNama:    "SMKS AL AZHAR SEMPU",
+		TahunAjaran:    "2026/2027",
+		Semester:       "1 (Ganjil)",
+		JenisRapor:     "Laporan Hasil Penilaian Akhir Semester (PAS / SAS)",
+		JenisRaporCode: "final",
+		Fase:           "Fase E",
+		Kelas:          "X TKJ 1",
+		TanggalCetak:   "23 Desember 2026",
+		KotaSekolah:    "Banyuwangi",
+		Student:        models.Student{Name: "Siti Rahma", Nisn: "0099887766"},
+	}
+
+	html, err := svc.GenerateReportHTML(reportData)
+	if err != nil {
+		t.Fatalf("GenerateReportHTML returned error: %v", err)
+	}
+	if !containsString(html, "Capaian Kompetensi Akhir Semester") {
+		t.Errorf("Expected final report HTML to contain 'Capaian Kompetensi Akhir Semester'")
+	}
+}
+
+func TestFilterGradeProgressForUser(t *testing.T) {
+	all := []GradeProgressItem{
+		{RombelID: "r1", RombelName: "X RPL 1", SubjectID: "s1", SubjectName: "Matematika", GuruIDs: []string{"g1"}, GuruName: "Guru A", TotalStudents: 30, GradedStudents: 30, Percentage: 100, IsComplete: true},
+		{RombelID: "r1", RombelName: "X RPL 1", SubjectID: "s2", SubjectName: "Bahasa Indonesia", GuruIDs: []string{"g2"}, GuruName: "Guru B", TotalStudents: 30, GradedStudents: 15, Percentage: 50, IsComplete: false},
+		{RombelID: "r1", RombelName: "X RPL 1", SubjectID: "s3", SubjectName: "Konsentrasi Keahlian", GuruIDs: []string{"g1", "g3"}, GuruName: "Guru A / Guru C", TotalStudents: 30, GradedStudents: 0, Percentage: 0, IsComplete: false, IsTeamTeaching: true},
+		{RombelID: "r2", RombelName: "XI RPL 1", SubjectID: "s1", SubjectName: "Matematika", GuruIDs: []string{"g1"}, GuruName: "Guru A", TotalStudents: 28, GradedStudents: 14, Percentage: 50, IsComplete: false},
+		{RombelID: "r2", RombelName: "XI RPL 1", SubjectID: "s4", SubjectName: "Sejarah", GuruIDs: nil, GuruName: "-", TotalStudents: 28, GradedStudents: 0, Percentage: 0, IsComplete: false},
+		{RombelID: "r3", RombelName: "XII TKJ 1", SubjectID: "s2", SubjectName: "Bahasa Indonesia", GuruIDs: []string{"g2"}, GuruName: "Guru B", TotalStudents: 32, GradedStudents: 32, Percentage: 100, IsComplete: true},
+	}
+
+	t.Run("admin sees all subjects across all rombels", func(t *testing.T) {
+		res := FilterGradeProgressForUser(all, string(models.RoleAdmin), "admin-1", nil)
+		if res.Scope != "admin" {
+			t.Fatalf("expected scope admin, got %s", res.Scope)
+		}
+		if len(res.Progress) != len(all) {
+			t.Fatalf("expected %d items, got %d", len(all), len(res.Progress))
+		}
+		if len(res.MyProgress) != 0 || len(res.WaliProgress) != 0 {
+			t.Fatalf("expected empty my/wali slices for admin, got my=%d wali=%d", len(res.MyProgress), len(res.WaliProgress))
+		}
+		// Mutating returned slice must not mutate original cached slice
+		res.Progress[0].SubjectName = "Mutated"
+		if all[0].SubjectName != "Matematika" {
+			t.Fatal("mutating returned admin progress corrupted source slice")
+		}
+	})
+
+	t.Run("regular guru sees only own subjects including team teaching", func(t *testing.T) {
+		res := FilterGradeProgressForUser(all, string(models.RoleGuru), "g1", nil)
+		if res.Scope != "guru" {
+			t.Fatalf("expected scope guru, got %s", res.Scope)
+		}
+		if len(res.MyProgress) != 3 {
+			t.Fatalf("expected 3 owned items for g1, got %d", len(res.MyProgress))
+		}
+		if len(res.Progress) != 3 {
+			t.Fatalf("expected progress to mirror my_progress (3), got %d", len(res.Progress))
+		}
+		if len(res.WaliProgress) != 0 {
+			t.Fatalf("expected 0 wali items for regular guru, got %d", len(res.WaliProgress))
+		}
+		for _, item := range res.MyProgress {
+			found := false
+			for _, gid := range item.GuruIDs {
+				if gid == "g1" {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("unexpected item %s/%s not taught by g1", item.RombelID, item.SubjectID)
+			}
+		}
+	})
+
+	t.Run("wali kelas sees own subjects and all subjects in homeroom without duplicates in combined progress", func(t *testing.T) {
+		// g1 is wali kelas of r1 (3 subjects: s1 by g1, s2 by g2, s3 by g1+g3) and also teaches r2/s1
+		res := FilterGradeProgressForUser(all, string(models.RoleGuru), "g1", []string{"r1"})
+		if res.Scope != "wali_kelas" {
+			t.Fatalf("expected scope wali_kelas, got %s", res.Scope)
+		}
+		if len(res.MyProgress) != 3 {
+			t.Fatalf("expected 3 own subjects for g1, got %d", len(res.MyProgress))
+		}
+		if len(res.WaliProgress) != 3 {
+			t.Fatalf("expected 3 subjects in homeroom r1, got %d", len(res.WaliProgress))
+		}
+		// Combined union: r1/s1, r1/s2, r1/s3, r2/s1 (4 unique items, r3/s2 and r2/s4 excluded)
+		if len(res.Progress) != 4 {
+			t.Fatalf("expected 4 deduplicated combined items, got %d", len(res.Progress))
+		}
+		for _, item := range res.Progress {
+			if item.RombelID == "r3" || (item.RombelID == "r2" && item.SubjectID == "s4") {
+				t.Errorf("leaked unrelated item %s/%s into wali kelas response", item.RombelID, item.SubjectID)
+			}
+		}
+	})
+
+	t.Run("multi-rombel wali kelas with no teaching assignments still sees all homeroom subjects", func(t *testing.T) {
+		res := FilterGradeProgressForUser(all, string(models.RoleGuru), "g-wali-only", []string{"r1", "r2"})
+		if res.Scope != "wali_kelas" {
+			t.Fatalf("expected scope wali_kelas, got %s", res.Scope)
+		}
+		if len(res.MyProgress) != 0 {
+			t.Fatalf("expected 0 own subjects, got %d", len(res.MyProgress))
+		}
+		if len(res.WaliProgress) != 5 {
+			t.Fatalf("expected 5 subjects across r1 and r2, got %d", len(res.WaliProgress))
+		}
+		if len(res.Progress) != 5 {
+			t.Fatalf("expected 5 combined items, got %d", len(res.Progress))
+		}
+	})
 }
 
 func containsString(s, substr string) bool {

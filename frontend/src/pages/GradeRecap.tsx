@@ -10,20 +10,25 @@ import {
   BookOpen,
   Info,
   AlertCircle,
+  History,
 } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
 import { gradeService } from '../services/grade.service';
 import { isAbortError } from '../services/api';
 import {
   Rombel,
+  Semester,
   SubjectRecapItem,
   StudentRecapRow,
   RecapMatrixResponse,
 } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
+import { GreetingCard, GreetingCardButton } from '../components/common/GreetingCard';
+import { ActiveSemesterBanner } from '../components/common/ActiveSemesterBanner';
+import { getSemesterEventMeta } from '../utils/semester';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 interface GradeRecapTableRowProps {
@@ -74,7 +79,9 @@ const GradeRecapTableRow: React.FC<GradeRecapTableRowProps> = React.memo(
           >
             <span
               className={`inline-block px-2 py-0.5 rounded-full text-xs font-bold ${
-                score >= 85
+                g?.is_locked
+                  ? 'text-amber-900 bg-amber-100 border border-amber-300'
+                  : score >= 85
                   ? 'text-emerald-900 bg-emerald-50 border border-emerald-200'
                   : score >= 75
                   ? 'text-blue-900 bg-blue-50 border border-blue-200'
@@ -82,8 +89,9 @@ const GradeRecapTableRow: React.FC<GradeRecapTableRowProps> = React.memo(
                   ? 'text-amber-900 bg-amber-50 border border-amber-200'
                   : 'text-m3-outline'
               }`}
+              title={g?.is_locked ? 'Menunggu kelengkapan penginputan seluruh guru team teaching' : g?.deskripsi_capaian || ''}
             >
-              {score > 0 ? score : '-'}
+              {g?.is_locked ? 'Proses' : score > 0 ? score : '-'}
             </span>
           </td>
         );
@@ -108,15 +116,25 @@ const GradeRecapTableRow: React.FC<GradeRecapTableRowProps> = React.memo(
 
       {/* Action button */}
       <td className="py-3.5 px-3 text-center border-l border-m3-outline-variant/20">
-        <button
-          type="button"
-          onClick={() => onSelectStudent(st)}
-          className="p-2 rounded-full hover:bg-m3-primary/10 text-m3-primary transition-colors cursor-pointer min-h-[36px] min-w-[36px] flex items-center justify-center mx-auto"
-          title="Lihat Rincian & Deskripsi Capaian"
-          aria-label={`Rincian capaian ${st.student_name}`}
-        >
-          <Info className="w-4 h-4" />
-        </button>
+        <div className="flex items-center justify-center gap-1">
+          <button
+            type="button"
+            onClick={() => onSelectStudent(st)}
+            className="p-2 rounded-full hover:bg-m3-primary/10 text-m3-primary transition-colors cursor-pointer min-h-[36px] min-w-[36px] flex items-center justify-center"
+            title="Lihat Rincian & Deskripsi Capaian"
+            aria-label={`Rincian capaian ${st.student_name}`}
+          >
+            <Info className="w-4 h-4" />
+          </button>
+          <Link
+            to={`/students/${st.student_id}/history`}
+            className="p-2 rounded-full hover:bg-m3-primary/10 text-m3-primary transition-colors min-h-[36px] min-w-[36px] flex items-center justify-center"
+            title="Riwayat Nilai Semester 1-6"
+            aria-label={`Riwayat nilai semester 1 sampai 6 ${st.student_name}`}
+          >
+            <History className="w-4 h-4" />
+          </Link>
+        </div>
       </td>
     </tr>
   )
@@ -124,18 +142,34 @@ const GradeRecapTableRow: React.FC<GradeRecapTableRowProps> = React.memo(
 GradeRecapTableRow.displayName = 'GradeRecapTableRow';
 
 export const GradeRecap: React.FC = () => {
-  const { user } = useAuth();
+  const { user, activeSemester, syncActiveSemester } = useAuth();
+  const navigate = useNavigate();
   const isAdmin = user?.role === 'admin';
-  const isWaliKelas = !!user?.wali_kelas_rombel;
+
+  const myWaliRombelIds = useMemo(() => {
+    if (user?.wali_kelas_rombels && user.wali_kelas_rombels.length > 0) {
+      return user.wali_kelas_rombels.map((r) => r.id);
+    }
+    return user?.wali_kelas_rombel?.id ? [user.wali_kelas_rombel.id] : [];
+  }, [user]);
 
   const [rombels, setRombels] = useState<Rombel[]>([]);
   const [selectedRombelId, setSelectedRombelId] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
+  const availableRombels = useMemo(() => {
+    if (isAdmin) return rombels;
+    if (myWaliRombelIds.length > 0) {
+      return rombels.filter((r) => myWaliRombelIds.includes(r.id));
+    }
+    return rombels;
+  }, [rombels, myWaliRombelIds, isAdmin]);
+
   const [subjects, setSubjects] = useState<SubjectRecapItem[]>([]);
   const [students, setStudents] = useState<StudentRecapRow[]>([]);
   const [rombelDetail, setRombelDetail] = useState<Rombel | null>(null);
+  const [recapSemester, setRecapSemester] = useState<Semester | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const debouncedSearchQuery = useDebouncedValue(searchQuery, 200);
 
@@ -164,8 +198,8 @@ export const GradeRecap: React.FC = () => {
         const list = (res.rombels || []).filter((r: Rombel) => (r.student_count || 0) > 0);
         setRombels(list);
 
-        if (isWaliKelas && user?.wali_kelas_rombel?.id) {
-          setSelectedRombelId(user.wali_kelas_rombel.id);
+        if (myWaliRombelIds.length > 0) {
+          setSelectedRombelId((prev) => (prev && myWaliRombelIds.includes(prev) ? prev : myWaliRombelIds[0]));
         } else if (list.length > 0) {
           setSelectedRombelId((prev) => (prev && list.some((r) => r.id === prev) ? prev : list[0].id));
         }
@@ -182,7 +216,7 @@ export const GradeRecap: React.FC = () => {
 
     fetchRombels();
     return () => controller.abort();
-  }, [isAdmin, isWaliKelas, user?.id, user?.wali_kelas_rombel?.id]);
+  }, [myWaliRombelIds]);
 
   // Load recap matrix when rombel changes
   const fetchRecap = useCallback(async () => {
@@ -201,6 +235,10 @@ export const GradeRecap: React.FC = () => {
       setSubjects(res.subjects || []);
       setStudents(res.students || []);
       setRombelDetail(res.rombel || null);
+      if (res.semester) {
+        setRecapSemester(res.semester);
+        syncActiveSemester(res.semester);
+      }
     } catch (err: any) {
       if (!isAbortError(err) && recapFetchIdRef.current === fetchId) {
         setError(err.message || 'Gagal memuat rekap nilai siswa');
@@ -210,7 +248,16 @@ export const GradeRecap: React.FC = () => {
         setLoading(false);
       }
     }
-  }, [selectedRombelId]);
+  }, [selectedRombelId, syncActiveSemester]);
+
+  const prevSemesterIdRef = useRef<string | null>(activeSemester?.id ?? null);
+  useEffect(() => {
+    const nextId = activeSemester?.id ?? null;
+    if (prevSemesterIdRef.current && nextId && prevSemesterIdRef.current !== nextId) {
+      fetchRecap();
+    }
+    prevSemesterIdRef.current = nextId;
+  }, [activeSemester?.id, fetchRecap]);
 
   useEffect(() => {
     fetchRecap();
@@ -243,42 +290,42 @@ export const GradeRecap: React.FC = () => {
     );
   }, [students, debouncedSearchQuery]);
 
+  const currentSemester = recapSemester || activeSemester;
+  const currentRombel = rombelDetail || rombels.find((r) => r.id === selectedRombelId) || null;
+  const semMeta = getSemesterEventMeta(currentSemester, currentRombel);
+
   return (
     <div className="space-y-6 max-w-full pb-16">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-bold tracking-tight text-m3-on-surface">
-              Rekapitulasi Nilai Siswa
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-950 border border-emerald-300">
-              Matriks Rapor Asesmen
-            </span>
+      {/* Header Banner */}
+      <GreetingCard
+        badge={
+          semMeta.hasSemester
+            ? `${semMeta.eventName} • ${semMeta.semesterLabel} TA ${semMeta.tahunAjaran}`
+            : 'Matriks Rapor Asesmen • Kurikulum Merdeka'
+        }
+        title="Rekapitulasi Nilai Siswa"
+        description="Matriks nilai seluruh mata pelajaran, rata-rata nilai, dan pemeringkatan kelas rombongan belajar."
+        actions={
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <GreetingCardButton
+              variant="secondary"
+              onClick={fetchRecap}
+              disabled={loading}
+              icon={<RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />}
+            >
+              Segarkan
+            </GreetingCardButton>
+
+            <Link to="/reports">
+              <GreetingCardButton variant="primary" icon={<Printer className="w-4 h-4" />}>
+                Cetak Rapor Siswa
+              </GreetingCardButton>
+            </Link>
           </div>
-          <p className="text-sm text-m3-on-surface-variant mt-1">
-            Matriks nilai seluruh mata pelajaran, rata-rata nilai, dan pemeringkatan kelas rombongan belajar.
-          </p>
-        </div>
+        }
+      />
 
-        <div className="flex items-center gap-2.5">
-          <M3Button
-            variant="outlined"
-            size="sm"
-            onClick={fetchRecap}
-            disabled={loading}
-            icon={<RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />}
-          >
-            Segarkan
-          </M3Button>
-
-          <Link to="/reports">
-            <M3Button variant="filled" size="sm" icon={<Printer className="w-4 h-4" />}>
-              Cetak Rapor Siswa
-            </M3Button>
-          </Link>
-        </div>
-      </div>
+      <ActiveSemesterBanner semester={currentSemester} rombel={currentRombel} context="recap" />
 
       {error && (
         <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-xs sm:text-sm font-semibold flex items-center gap-2">
@@ -294,7 +341,7 @@ export const GradeRecap: React.FC = () => {
           <div>
             <SearchableRombelSelect
               label="Pilih Rombongan Belajar (Kelas)"
-              rombels={rombels}
+              rombels={availableRombels}
               selectedRombelId={selectedRombelId}
               onSelect={(id) => setSelectedRombelId(id)}
               filterEmpty={true}
@@ -470,7 +517,23 @@ export const GradeRecap: React.FC = () => {
               })}
           </div>
 
-          <div className="pt-3 border-t border-m3-outline-variant/30 flex justify-end">
+          <div className="pt-3 border-t border-m3-outline-variant/30 flex items-center justify-between gap-2 flex-wrap">
+            {selectedStudent ? (
+              <M3Button
+                variant="tonal"
+                size="sm"
+                icon={<History className="w-4 h-4" />}
+                onClick={() => {
+                  const id = selectedStudent.student_id;
+                  setSelectedStudent(null);
+                  navigate(`/students/${id}/history`);
+                }}
+              >
+                Riwayat Sem. 1-6
+              </M3Button>
+            ) : (
+              <span />
+            )}
             <M3Button variant="text" onClick={() => setSelectedStudent(null)}>
               Tutup
             </M3Button>

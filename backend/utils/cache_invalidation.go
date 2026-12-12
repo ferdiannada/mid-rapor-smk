@@ -18,7 +18,7 @@ const (
 	CacheKeySubjects             = "master:subjects"
 	CacheKeyRombels              = "master:rombels"
 	CacheKeyDashboardStats       = "dashboard:stats"
-	CacheKeyGradeProgressPrefix  = "dashboard:grade-progress:sem:"
+	CacheKeyGradeProgressPrefix  = "dashboard:grade-progress:v2:sem:"
 	CacheKeyUserAuthPrefix       = "auth:user_state:"
 	CacheKeyUserAuthVerPrefix    = "auth:user_ver:"
 )

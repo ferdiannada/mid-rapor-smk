@@ -13,6 +13,22 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({ user, logout }
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
+  const waliRombels =
+    user?.wali_kelas_rombels && user.wali_kelas_rombels.length > 0
+      ? user.wali_kelas_rombels
+      : user?.wali_kelas_rombel
+      ? [user.wali_kelas_rombel]
+      : [];
+
+  const waliRoleLabel =
+    user?.role === 'admin'
+      ? 'Administrator'
+      : waliRombels.length > 1
+      ? `Wali (${waliRombels.map((r) => r.name).join(', ')})`
+      : waliRombels.length === 1
+      ? `Wali Kelas (${waliRombels[0].name})`
+      : 'Guru';
+
   useClickOutside(dropdownRef, () => setIsOpen(false), isOpen);
 
   const getRoleBadge = (role?: string) => {
@@ -44,12 +60,8 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({ user, logout }
         </div>
         <div className="text-left hidden md:block">
           <p className="text-xs font-bold text-m3-on-surface line-clamp-1">{user?.name}</p>
-          <p className="text-[10px] text-m3-on-surface-variant font-medium capitalize">
-            {user?.role === 'admin'
-              ? 'Administrator'
-              : user?.wali_kelas_rombel
-              ? `Wali Kelas (${user.wali_kelas_rombel.name})`
-              : 'Guru'}
+          <p className="text-[10px] text-m3-on-surface-variant font-medium capitalize" title={waliRoleLabel}>
+            {waliRoleLabel}
           </p>
         </div>
       </button>
@@ -79,10 +91,12 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({ user, logout }
                 <span className="font-semibold text-m3-on-surface font-mono">{user.nip_nik}</span>
               </div>
             )}
-            {user?.wali_kelas_rombel && (
-              <div className="flex justify-between">
-                <span>Wali Kelas:</span>
-                <span className="font-bold text-m3-primary">{user.wali_kelas_rombel.name}</span>
+            {waliRombels.length > 0 && (
+              <div className="flex justify-between items-start gap-2">
+                <span className="shrink-0">{waliRombels.length > 1 ? 'Wali Kelas:' : 'Wali Kelas:'}</span>
+                <span className="font-bold text-m3-primary text-right">
+                  {waliRombels.map((r) => r.name).join(', ')}
+                </span>
               </div>
             )}
             <div className="flex justify-between items-center pt-1 border-t border-m3-outline-variant/20">

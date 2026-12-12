@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Printer,
   Download,
@@ -11,6 +12,7 @@ import {
   Eye,
   FileText,
   BarChart3,
+  History,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
@@ -24,6 +26,8 @@ import {
 } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
+import { GreetingCard, GreetingCardButton } from '../components/common/GreetingCard';
+import { getSemesterEventMeta, isFinalReportCode } from '../utils/semester';
 
 const formatNisNisn = (st?: { nis?: string; nisn?: string }) => {
   if (!st) return '-';
@@ -71,19 +75,49 @@ const formatNip = (nip?: string) => {
   return clean;
 };
 
+const sanitizeCssString = (val?: string) =>
+  (val || '').replace(/[\\"\r\n]/g, ' ').trim();
+
 export const Reports: React.FC = () => {
-  const { user } = useAuth();
+  const { user, activeSemester } = useAuth();
+  const navigate = useNavigate();
   const isAdmin = user?.role === 'admin';
-  const isWaliKelas = !!user?.wali_kelas_rombel;
+
+  const myWaliRombelIds = useMemo(() => {
+    if (user?.wali_kelas_rombels && user.wali_kelas_rombels.length > 0) {
+      return user.wali_kelas_rombels.map((r) => r.id);
+    }
+    return user?.wali_kelas_rombel?.id ? [user.wali_kelas_rombel.id] : [];
+  }, [user]);
 
   // Selection states
   const [rombels, setRombels] = useState<Rombel[]>([]);
   const [selectedRombelId, setSelectedRombelId] = useState<string>('');
+
+  const selectedRombel = useMemo(
+    () => rombels.find((r) => r.id === selectedRombelId) || null,
+    [rombels, selectedRombelId]
+  );
+  const semMeta = getSemesterEventMeta(activeSemester, selectedRombel);
+
+  const availableRombels = useMemo(() => {
+    if (isAdmin) return rombels;
+    if (myWaliRombelIds.length > 0) {
+      return rombels.filter((r) => myWaliRombelIds.includes(r.id));
+    }
+    return rombels;
+  }, [rombels, myWaliRombelIds, isAdmin]);
+
   const [students, setStudents] = useState<Student[]>([]);
   const [selectedStudentId, setSelectedStudentId] = useState<string>('');
 
   // Report Preview Data
   const [reportData, setReportData] = useState<StudentReportData | null>(null);
+  const isFinalReport = reportData
+    ? isFinalReportCode(reportData.jenis_rapor_code || reportData.jenis_rapor)
+    : semMeta.isFinal;
+  const paperRef = React.useRef<HTMLDivElement>(null);
+  const [estimatedPages, setEstimatedPages] = useState<number>(1);
 
   // Grade Progress Data
   const [progressList, setProgressList] = useState<GradeProgressItem[]>([]);
@@ -93,9 +127,35 @@ export const Reports: React.FC = () => {
   const [loadingReport, setLoadingReport] = useState<boolean>(false);
   const [downloadingPdf, setDownloadingPdf] = useState<boolean>(false);
   const [downloadingZip, setDownloadingZip] = useState<boolean>(false);
+  const [isPrinting, setIsPrinting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [studentSearch, setStudentSearch] = useState<string>('');
+
+  // Estimate printed page count based on paper scrollHeight
+  useEffect(() => {
+    const calculatePages = () => {
+      if (!paperRef.current) return;
+      // Printable A4 page content inside web preview padding is ~1040px
+      const h = paperRef.current.scrollHeight;
+      const pages = Math.max(1, Math.ceil(h / 1040));
+      setEstimatedPages(pages);
+    };
+
+    calculatePages();
+    const timer = setTimeout(calculatePages, 250);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && paperRef.current) {
+      ro = new ResizeObserver(() => calculatePages());
+      ro.observe(paperRef.current);
+    }
+
+    return () => {
+      clearTimeout(timer);
+      if (ro) ro.disconnect();
+    };
+  }, [reportData]);
 
   // 1. Load Rombels on mount
   useEffect(() => {
@@ -109,8 +169,8 @@ export const Reports: React.FC = () => {
         );
         setRombels(list);
 
-        if (isWaliKelas && user?.wali_kelas_rombel?.id) {
-          setSelectedRombelId(user.wali_kelas_rombel.id);
+        if (myWaliRombelIds.length > 0) {
+          setSelectedRombelId((prev) => (prev && myWaliRombelIds.includes(prev) ? prev : myWaliRombelIds[0]));
         } else if (list.length > 0) {
           setSelectedRombelId((prev) => (prev && list.some((r) => r.id === prev) ? prev : list[0].id));
         }
@@ -123,7 +183,7 @@ export const Reports: React.FC = () => {
 
     fetchRombels();
     return () => controller.abort();
-  }, [isAdmin, isWaliKelas, user?.id, user?.wali_kelas_rombel?.id]);
+  }, [myWaliRombelIds]);
 
   // 2. Load Students when Rombel changes
   useEffect(() => {
@@ -183,16 +243,16 @@ export const Reports: React.FC = () => {
     return () => {
       controller.abort();
     };
-  }, [selectedStudentId]);
+  }, [selectedStudentId, activeSemester?.id]);
 
-  // 4. Load Grade Progress for monitoring (once on mount)
+  // 4. Load Grade Progress for monitoring (on mount or when active semester changes)
   useEffect(() => {
     const controller = new AbortController();
     const fetchProgress = async () => {
       try {
         const res = await reportService.getGradeProgress(undefined, controller.signal);
         if (!controller.signal.aborted) {
-          setProgressList(res.progress || []);
+          setProgressList(isAdmin ? res.progress || [] : res.wali_progress ?? res.progress ?? []);
         }
       } catch (err) {
         if (!isAbortError(err)) {
@@ -203,7 +263,7 @@ export const Reports: React.FC = () => {
 
     fetchProgress();
     return () => controller.abort();
-  }, []);
+  }, [activeSemester?.id, isAdmin]);
 
   // Handle single PDF download
   const handleDownloadPDF = async () => {
@@ -243,9 +303,97 @@ export const Reports: React.FC = () => {
     }
   };
 
-  // Direct print via browser
-  const handlePrint = () => {
-    window.print();
+  // Keep document.title clean during print so browser header stays blank
+  useEffect(() => {
+    let prevTitle = document.title;
+    const handleBeforePrint = () => {
+      prevTitle = document.title;
+      document.title = '';
+    };
+    const handleAfterPrint = () => {
+      document.title = prevTitle || 'Rapor SMK - Penilaian Tengah Semester (Kurikulum Merdeka)';
+    };
+
+    window.addEventListener('beforeprint', handleBeforePrint);
+    window.addEventListener('afterprint', handleAfterPrint);
+
+    return () => {
+      window.removeEventListener('beforeprint', handleBeforePrint);
+      window.removeEventListener('afterprint', handleAfterPrint);
+    };
+  }, []);
+
+  // Direct print via isolated print-ready iframe matching server PDF layout
+  const handlePrint = async () => {
+    if (!reportData) return;
+    let handedOffToIframe = false;
+    try {
+      setIsPrinting(true);
+      setError(null);
+
+      let html = '';
+      try {
+        html = await reportService.getStudentReportHTML(reportData.student.id);
+      } catch (fetchErr) {
+        console.warn('Gagal memuat HTML cetak dari server, fallback ke print jendela aktif', fetchErr);
+      }
+
+      if (html) {
+        const iframe = document.createElement('iframe');
+        iframe.setAttribute(
+          'style',
+          'position:fixed;top:0;left:0;width:0;height:0;border:0;visibility:hidden;z-index:-9999;'
+        );
+        document.body.appendChild(iframe);
+
+        const iframeDoc = iframe.contentWindow?.document || iframe.contentDocument;
+        if (iframeDoc && iframe.contentWindow) {
+          handedOffToIframe = true;
+          iframeDoc.open();
+          iframeDoc.write(html);
+          iframeDoc.close();
+
+          const triggerPrint = () => {
+            try {
+              iframe.contentWindow?.focus();
+              iframe.contentWindow?.print();
+            } catch (pErr) {
+              console.error('Error saat print iframe:', pErr);
+              const originalTitle = document.title;
+              document.title = '';
+              window.print();
+              document.title = originalTitle;
+            } finally {
+              setTimeout(() => {
+                if (document.body.contains(iframe)) {
+                  document.body.removeChild(iframe);
+                }
+                setIsPrinting(false);
+              }, 1000);
+            }
+          };
+
+          if (iframeDoc.readyState === 'complete') {
+            setTimeout(triggerPrint, 300);
+          } else {
+            iframe.onload = () => setTimeout(triggerPrint, 300);
+          }
+          return;
+        }
+      }
+
+      // Fallback direct window print
+      const originalTitle = document.title;
+      document.title = '';
+      window.print();
+      document.title = originalTitle;
+    } catch (err: any) {
+      setError(err.message || 'Gagal memproses cetak rapor');
+    } finally {
+      if (!handedOffToIframe) {
+        setIsPrinting(false);
+      }
+    }
   };
 
   // Filter students for sidebar
@@ -338,86 +486,191 @@ export const Reports: React.FC = () => {
     <div className="space-y-6 max-w-full pb-16 print:p-0 print:m-0">
       {/* Print CSS styles */}
       <style>{`
-        @media print {
-          body {
-            background: white !important;
-            color: black !important;
+        @page {
+          size: A4 portrait;
+          margin: 12mm 15mm 15mm 15mm;
+          @top-left {
+            content: "";
           }
-          nav, aside, header, .no-print {
+          @top-center {
+            content: "";
+          }
+          @top-right {
+            content: "";
+          }
+          @bottom-left {
+            content: "${sanitizeCssString(reportData?.student?.name)} • ${sanitizeCssString(reportData?.kelas)}";
+            font-family: 'Times New Roman', Times, serif;
+            font-size: 8.5pt;
+            color: #555;
+          }
+          @bottom-center {
+            content: "";
+          }
+          @bottom-right {
+            content: "Halaman " counter(page) " dari " counter(pages);
+            font-family: 'Times New Roman', Times, serif;
+            font-size: 8.5pt;
+            color: #555;
+          }
+        }
+        @page :first {
+          @top-left {
+            content: "";
+          }
+          @top-center {
+            content: "";
+          }
+          @top-right {
+            content: none;
+          }
+        }
+        @media print {
+          html, body, #root, #root > div, .h-screen, main, [class*="overflow-"] {
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            overflow: visible !important;
+            position: static !important;
+            background: white !important;
+          }
+          html, body {
+            color: black !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            font-family: 'Times New Roman', Times, serif !important;
+            font-size: 10.5pt !important;
+            line-height: 1.38 !important;
+          }
+          * {
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+          nav, aside, header, .no-print, [role="navigation"] {
             display: none !important;
           }
           main {
             padding: 0 !important;
             margin: 0 !important;
+            width: 100% !important;
           }
           .rapor-paper {
             box-shadow: none !important;
             border: none !important;
             padding: 0 !important;
+            margin: 0 !important;
             width: 100% !important;
             max-width: 100% !important;
+            min-height: auto !important;
+            font-family: 'Times New Roman', Times, serif !important;
+          }
+          table {
+            page-break-inside: auto;
+            break-inside: auto;
+          }
+          thead {
+            display: table-header-group !important;
+            page-break-inside: avoid !important;
+            break-inside: avoid !important;
+          }
+          tbody tr {
+            page-break-inside: avoid !important;
+            break-inside: avoid !important;
+          }
+          .group-header-row {
+            background-color: #f2f4f7 !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+            page-break-inside: avoid !important;
+            break-inside: avoid !important;
+            page-break-after: avoid !important;
+            break-after: avoid !important;
+          }
+          .section-heading {
+            page-break-after: avoid !important;
+            break-after: avoid !important;
+            page-break-inside: avoid !important;
+            break-inside: avoid !important;
+          }
+          .keep-together {
+            page-break-inside: avoid !important;
+            break-inside: avoid !important;
+          }
+          .signatures-block {
+            page-break-inside: avoid !important;
+            break-inside: avoid !important;
+          }
+          .signatures-block tr {
+            page-break-inside: avoid !important;
+            break-inside: avoid !important;
           }
         }
       `}</style>
 
-      {/* Header (Hidden on Print) */}
-      <div className="no-print flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-bold tracking-tight text-m3-on-surface">
-              Cetak Rapor Tengah Semester
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-950 border border-emerald-300">
-              Kurikulum Merdeka • A4 Print Ready
+      {/* Header Banner (Hidden on Print) */}
+      <GreetingCard
+        className="no-print"
+        badge={
+          <span className="flex items-center gap-1.5 flex-wrap">
+            <span>
+              {semMeta.hasSemester
+                ? `${semMeta.eventName} • ${semMeta.semesterLabel} TA ${semMeta.tahunAjaran}`
+                : 'Kurikulum Merdeka • A4 Standar Resmi'}
             </span>
+            {reportData && <span>• Multi-Halaman ({estimatedPages} Halaman)</span>}
+          </span>
+        }
+        title={isFinalReport ? 'Cetak Rapor Akhir Semester (SAS)' : 'Cetak Rapor Tengah Semester (STS)'}
+        description="Format resmi rapor SMK: rapi dan proporsional antar halaman tanpa pemaksaan ke satu lembar."
+        actions={
+          <div className="flex flex-wrap items-center gap-2.5">
+            {reportData?.student?.id && (
+              <GreetingCardButton
+                variant="secondary"
+                onClick={() => navigate(`/students/${reportData.student.id}/history`)}
+                icon={<History className="w-4 h-4 text-blue-200" />}
+              >
+                Riwayat Sem. 1-6
+              </GreetingCardButton>
+            )}
+
+            <GreetingCardButton
+              variant="secondary"
+              onClick={() => setShowProgressModal(true)}
+              icon={<BarChart3 className="w-4 h-4 text-blue-200" />}
+            >
+              Progres ({rombelProgress.percent}%)
+            </GreetingCardButton>
+
+            <GreetingCardButton
+              variant="secondary"
+              onClick={handleDownloadZip}
+              disabled={downloadingZip || students.length === 0}
+              icon={downloadingZip ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Archive className="w-4 h-4" />}
+            >
+              {downloadingZip ? 'Mengemas ZIP...' : 'Download ZIP'}
+            </GreetingCardButton>
+
+            <GreetingCardButton
+              variant="secondary"
+              onClick={handleDownloadPDF}
+              disabled={downloadingPdf || !reportData}
+              icon={downloadingPdf ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+            >
+              {downloadingPdf ? 'Merender...' : 'Download PDF'}
+            </GreetingCardButton>
+
+            <GreetingCardButton
+              variant="primary"
+              onClick={handlePrint}
+              disabled={!reportData || isPrinting}
+              icon={isPrinting ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Printer className="w-4 h-4" />}
+            >
+              {isPrinting ? 'Menyiapkan...' : 'Cetak Rapor'}
+            </GreetingCardButton>
           </div>
-          <p className="text-sm text-m3-on-surface-variant mt-1">
-            Pratinjau digital, cetak langsung via peramban, atau ekspor dokumen PDF & arsip ZIP.
-          </p>
-        </div>
-
-        {/* Action Buttons */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          <M3Button
-            variant="tonal"
-            size="sm"
-            onClick={() => setShowProgressModal(true)}
-            icon={<BarChart3 className="w-4 h-4 text-m3-primary" />}
-          >
-            <span>Progres Nilai ({rombelProgress.percent}%)</span>
-          </M3Button>
-
-          <M3Button
-            variant="outlined"
-            size="sm"
-            onClick={handleDownloadZip}
-            disabled={downloadingZip || students.length === 0}
-            icon={downloadingZip ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Archive className="w-4 h-4" />}
-          >
-            {downloadingZip ? 'Mengemas ZIP...' : 'Download ZIP Rombel'}
-          </M3Button>
-
-          <M3Button
-            variant="outlined"
-            size="sm"
-            onClick={handleDownloadPDF}
-            disabled={downloadingPdf || !reportData}
-            icon={downloadingPdf ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-          >
-            {downloadingPdf ? 'Merender...' : 'Download PDF'}
-          </M3Button>
-
-          <M3Button
-            variant="filled"
-            size="sm"
-            onClick={handlePrint}
-            disabled={!reportData}
-            icon={<Printer className="w-4 h-4" />}
-          >
-            Cetak Rapor
-          </M3Button>
-        </div>
-      </div>
+        }
+      />
 
       {/* Alerts (Hidden on Print) */}
       {error && (
@@ -457,7 +710,7 @@ export const Reports: React.FC = () => {
           <div>
             <SearchableRombelSelect
               label="Pilih Rombongan Belajar (Kelas)"
-              rombels={rombels}
+              rombels={availableRombels}
               selectedRombelId={selectedRombelId}
               onSelect={(id) => setSelectedRombelId(id)}
               filterEmpty={true}
@@ -569,9 +822,45 @@ export const Reports: React.FC = () => {
             </M3Card>
           ) : (
             <div className="w-full overflow-x-auto pb-4">
-              <div className="rapor-paper min-w-[620px] max-w-[800px] bg-white text-black p-4 sm:p-8 md:p-12 rounded-3xl shadow-m3-elevation-2 border border-slate-200 font-serif leading-relaxed text-sm mx-auto">
+              {/* Informational banner when report spans > 1 page */}
+              {estimatedPages > 1 && (
+                <div className="no-print mb-4 p-3.5 rounded-2xl bg-blue-50/90 border border-blue-200 text-xs text-blue-950 flex items-center justify-between gap-3 animate-fadeIn">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-7 h-7 rounded-lg bg-blue-100 flex items-center justify-center text-blue-700 shrink-0 font-bold text-xs">
+                      {estimatedPages}p
+                    </div>
+                    <div>
+                      <p className="font-bold">
+                        Rapor terformat {estimatedPages} halaman (Multi-Halaman Rapi)
+                      </p>
+                      <p className="text-[11px] text-blue-900 mt-0.5">
+                        Judul kolom tabel otomatis berulang di halaman lanjutan, baris tidak terpotong canggung, dan kolom tanda tangan tetap utuh di halaman akhir.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div
+                ref={paperRef}
+                className="rapor-paper relative min-w-[620px] max-w-[800px] bg-white text-black p-4 sm:p-8 md:p-12 text-sm leading-relaxed rounded-3xl shadow-m3-elevation-2 border border-slate-200 font-serif mx-auto"
+              >
+                {/* Visual Page Break Marker (Preview only, hidden on print) */}
+                {estimatedPages > 1 && (
+                  <div
+                    className="no-print absolute left-0 right-0 pointer-events-none flex items-center justify-center z-10"
+                    style={{ top: '1040px' }}
+                    title="Perkiraan batas perpindahan ke Halaman 2 saat dicetak"
+                  >
+                    <div className="w-full border-t-2 border-dashed border-indigo-400/80"></div>
+                    <span className="absolute px-3 py-0.5 bg-indigo-700 text-white text-[10px] font-bold rounded-full shadow-md tracking-wider flex items-center gap-1">
+                      <span>Batas Halaman 1 • Berlanjut ke Halaman 2</span>
+                    </span>
+                  </div>
+                )}
+
                 {/* Kop Surat Sekolah */}
-                <div className="border-b-4 border-double border-black pb-3 mb-5">
+                <div className="border-b-4 border-double border-black pb-3 mb-4">
                   <div className="flex items-center justify-between gap-3">
                     {reportData.logo_kiri ? (
                       <div className="w-16 h-16 sm:w-20 sm:h-20 shrink-0 flex items-center justify-center">
@@ -599,13 +888,7 @@ export const Reports: React.FC = () => {
                           {reportData.kop_baris_3}
                         </h4>
                       )}
-                      <h2 className="text-sm sm:text-base md:text-lg font-bold uppercase tracking-wider m-0 text-black leading-tight">
-                        LAPORAN HASIL BELAJAR PESERTA DIDIK
-                      </h2>
-                      <h3 className="text-xs sm:text-sm font-bold uppercase tracking-wider m-0 mt-0.5 text-black leading-tight">
-                        KURIKULUM MERDEKA
-                      </h3>
-                      <h1 className="text-sm sm:text-base font-bold uppercase m-0.5 mt-1 tracking-wide text-black leading-tight">
+                      <h1 className="text-sm sm:text-base md:text-lg font-bold uppercase m-0.5 tracking-wide text-black leading-tight">
                         {reportData.sekolah_nama}
                       </h1>
                       <p className="text-[11px] sm:text-xs text-slate-800 m-0 leading-tight mt-1">
@@ -633,7 +916,7 @@ export const Reports: React.FC = () => {
                 </div>
 
                 {/* Identitas Siswa */}
-                <table className="w-full text-xs mb-5 border-collapse">
+                <table className="w-full text-xs mb-5 border-collapse break-inside-avoid">
                   <tbody>
                     <tr>
                       <td className="w-[18%] py-0.5 align-top">Nama Peserta Didik</td>
@@ -687,23 +970,23 @@ export const Reports: React.FC = () => {
                 </table>
 
                 {/* A. Nilai Mata Pelajaran */}
-                <div className="font-bold text-xs uppercase mb-1.5">
+                <div className="section-heading font-bold text-xs uppercase mb-1.5 break-after-avoid">
                   A. Capaian Hasil Belajar Mata Pelajaran
                 </div>
                 <table className="w-full text-xs border border-black border-collapse mb-5">
-                  <thead>
+                  <thead className="bg-slate-100 print:bg-slate-100 break-inside-avoid">
                     <tr className="bg-slate-100">
-                      <th className="border border-black p-1.5 w-8 text-center">
+                      <th className="border border-black p-1.5 w-[5%] text-center">
                         No
                       </th>
-                      <th className="border border-black p-1.5 text-left w-56">
+                      <th className="border border-black p-1.5 text-left w-[32%]">
                         Mata Pelajaran
                       </th>
-                      <th className="border border-black p-1.5 w-16 text-center">
+                      <th className="border border-black p-1.5 w-[10%] text-center">
                         Nilai Akhir
                       </th>
-                      <th className="border border-black p-1.5 text-left">
-                        Capaian Kompetensi Tengah Semester
+                      <th className="border border-black p-1.5 text-left w-[53%]">
+                        {isFinalReport ? 'Capaian Kompetensi Akhir Semester' : 'Capaian Kompetensi Tengah Semester'}
                       </th>
                     </tr>
                   </thead>
@@ -711,16 +994,16 @@ export const Reports: React.FC = () => {
                     {groupedGrades.length > 0 ? (
                       groupedGrades.map((group) => (
                         <React.Fragment key={group.kode_kelompok}>
-                          <tr className="bg-slate-100 font-bold print:bg-slate-100">
+                          <tr className="group-header-row bg-slate-100 font-bold print:bg-slate-100 break-after-avoid break-inside-avoid">
                             <td
                               colSpan={4}
-                              className="border border-black px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-800"
+                              className="border border-black px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-800"
                             >
                               {group.nama_kelompok}
                             </td>
                           </tr>
                           {group.grades.map((g) => (
-                            <tr key={g.subject_id}>
+                            <tr key={g.subject_id} className="break-inside-avoid">
                               <td className="border border-black p-1.5 text-center">
                                 {g.no}
                               </td>
@@ -737,7 +1020,7 @@ export const Reports: React.FC = () => {
                               <td className="border border-black p-1.5 text-center font-bold">
                                 {g.nilai_akhir > 0 ? g.nilai_akhir : '-'}
                               </td>
-                              <td className="border border-black p-1.5 text-justify text-[11px] leading-relaxed">
+                              <td className="border border-black p-1.5 text-[11px] text-justify leading-relaxed">
                                 {g.deskripsi_capaian}
                               </td>
                             </tr>
@@ -758,161 +1041,171 @@ export const Reports: React.FC = () => {
                 </table>
 
                 {/* B. Ekstrakurikuler */}
-                <div className="font-bold text-xs uppercase mb-1.5">
-                  B. Kegiatan Ekstrakurikuler
-                </div>
-                <table className="w-full text-xs border border-black border-collapse mb-5">
-                  <thead>
-                    <tr className="bg-slate-100">
-                      <th className="border border-black p-1.5 w-8 text-center">
-                        No
-                      </th>
-                      <th className="border border-black p-1.5 text-left w-56">
-                        Kegiatan Ekstrakurikuler
-                      </th>
-                      <th className="border border-black p-1.5 w-24 text-center">
-                        Predikat
-                      </th>
-                      <th className="border border-black p-1.5 text-left">
-                        Keterangan
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {reportData.extracurricular &&
-                    reportData.extracurricular.length > 0 ? (
-                      reportData.extracurricular.map((ek, i) => (
-                        <tr key={ek.id}>
+                <div className="keep-together mb-5">
+                  <div className="section-heading font-bold text-xs uppercase mb-1.5 break-after-avoid">
+                    B. Kegiatan Ekstrakurikuler
+                  </div>
+                  <table className="w-full text-xs border border-black border-collapse">
+                    <thead className="bg-slate-100 print:bg-slate-100 break-inside-avoid">
+                      <tr className="bg-slate-100">
+                        <th className="border border-black p-1.5 w-[5%] text-center">
+                          No
+                        </th>
+                        <th className="border border-black p-1.5 text-left w-[35%]">
+                          Kegiatan Ekstrakurikuler
+                        </th>
+                        <th className="border border-black p-1.5 w-[15%] text-center">
+                          Predikat
+                        </th>
+                        <th className="border border-black p-1.5 text-left w-[45%]">
+                          Keterangan
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {reportData.extracurricular &&
+                      reportData.extracurricular.length > 0 ? (
+                        reportData.extracurricular.map((ek, i) => (
+                          <tr key={ek.id} className="break-inside-avoid">
+                            <td className="border border-black p-1.5 text-center">
+                              {i + 1}
+                            </td>
+                            <td className="border border-black p-1.5 font-bold">
+                              {ek.nama_ekskul}
+                            </td>
+                            <td className="border border-black p-1.5 text-center font-bold">
+                              {ek.predikat}
+                            </td>
+                            <td className="border border-black p-1.5">
+                              {ek.keterangan || '-'}
+                            </td>
+                          </tr>
+                        ))
+                      ) : (
+                        <tr className="break-inside-avoid">
                           <td className="border border-black p-1.5 text-center">
-                            {i + 1}
+                            1
                           </td>
-                          <td className="border border-black p-1.5 font-bold">
-                            {ek.nama_ekskul}
+                          <td className="border border-black p-1.5 text-center">
+                            -
                           </td>
-                          <td className="border border-black p-1.5 text-center font-bold">
-                            {ek.predikat}
+                          <td className="border border-black p-1.5 text-center">
+                            -
                           </td>
-                          <td className="border border-black p-1.5">
-                            {ek.keterangan || '-'}
+                          <td className="border border-black p-1.5 text-center">
+                            -
                           </td>
                         </tr>
-                      ))
-                    ) : (
-                      <tr>
-                        <td className="border border-black p-1.5 text-center">
-                          1
-                        </td>
-                        <td className="border border-black p-1.5 text-center">
-                          -
-                        </td>
-                        <td className="border border-black p-1.5 text-center">
-                          -
-                        </td>
-                        <td className="border border-black p-1.5 text-center">
-                          -
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
 
                 {/* C & D: Presensi & Catatan */}
-                <div className="grid grid-cols-12 gap-4 mb-8">
-                  {/* Presensi */}
-                  <div className="col-span-5">
-                    <div className="font-bold text-xs uppercase mb-1.5">
-                      C. Ketidakhadiran
-                    </div>
-                    <table className="w-full text-xs border border-black border-collapse">
-                      <tbody>
-                        <tr>
-                          <td className="border border-black p-1.5 w-[65%]">
-                            Sakit
-                          </td>
-                          <td className="border border-black p-1.5 text-center font-bold">
-                            {reportData.attendance ? reportData.attendance.sakit : 0} hari
-                          </td>
-                        </tr>
-                        <tr>
-                          <td className="border border-black p-1.5">Izin</td>
-                          <td className="border border-black p-1.5 text-center font-bold">
-                            {reportData.attendance ? reportData.attendance.izin : 0} hari
-                          </td>
-                        </tr>
-                        <tr>
-                          <td className="border border-black p-1.5">
-                            Tanpa Keterangan
-                          </td>
-                          <td className="border border-black p-1.5 text-center font-bold">
-                            {reportData.attendance ? reportData.attendance.tanpa_keterangan : 0} hari
-                          </td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
+                <div className="keep-together mb-6">
+                  <table className="w-full border-collapse">
+                    <tbody>
+                      <tr>
+                        {/* Presensi */}
+                        <td className="w-[40%] align-top pr-2">
+                          <div className="section-heading font-bold text-xs uppercase mb-1.5 break-after-avoid">
+                            C. Ketidakhadiran
+                          </div>
+                          <table className="w-full text-xs border border-black border-collapse">
+                            <tbody>
+                              <tr>
+                                <td className="border border-black p-1.5 w-[65%]">
+                                  Sakit
+                                </td>
+                                <td className="border border-black p-1.5 text-center font-bold w-[35%]">
+                                  {reportData.attendance ? reportData.attendance.sakit : 0} hari
+                                </td>
+                              </tr>
+                              <tr>
+                                <td className="border border-black p-1.5">Izin</td>
+                                <td className="border border-black p-1.5 text-center font-bold">
+                                  {reportData.attendance ? reportData.attendance.izin : 0} hari
+                                </td>
+                              </tr>
+                              <tr>
+                                <td className="border border-black p-1.5">
+                                  Tanpa Keterangan
+                                </td>
+                                <td className="border border-black p-1.5 text-center font-bold">
+                                  {reportData.attendance ? reportData.attendance.tanpa_keterangan : 0} hari
+                                </td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </td>
 
-                  {/* Catatan Wali Kelas */}
-                  <div className="col-span-7">
-                    <div className="font-bold text-xs uppercase mb-1.5">
-                      D. Catatan Wali Kelas
-                    </div>
-                    <table className="w-full text-xs border border-black border-collapse h-[86px]">
-                      <tbody>
-                        <tr>
-                          <td className="border border-black p-2 italic text-justify text-[11px] align-top">
-                            {reportData.wali_note?.catatan
-                              ? `"${reportData.wali_note.catatan}"`
-                              : '"Tingkatkan kedisiplinan dan semangat belajar dalam mencapai kompetensi yang diharapkan."'}
-                          </td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
+                        {/* Catatan Wali Kelas */}
+                        <td className="w-[60%] align-top pl-2">
+                          <div className="section-heading font-bold text-xs uppercase mb-1.5 break-after-avoid">
+                            D. Catatan Wali Kelas
+                          </div>
+                          <table className="w-full text-xs border border-black border-collapse">
+                            <tbody>
+                              <tr>
+                                <td className="border border-black p-2.5 text-[11px] italic text-justify align-top h-[90px]">
+                                  {reportData.wali_note?.catatan
+                                    ? `"${reportData.wali_note.catatan}"`
+                                    : '"Tingkatkan kedisiplinan dan semangat belajar dalam mencapai kompetensi yang diharapkan."'}
+                                </td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>
 
                 {/* Kolom Tanda Tangan */}
-                <table className="w-full text-xs mt-6 border-collapse print:mt-4 break-inside-avoid">
-                  <tbody>
-                    <tr>
-                      <td className="w-[45%] text-center align-top">
-                        <p className="m-0">Orang Tua/Wali</p>
-                        <div className="h-16"></div>
-                        <p className="m-0 tracking-widest text-slate-500">
-                          ................................................
-                        </p>
-                      </td>
-                      <td className="w-[10%]"></td>
-                      <td className="w-[45%] text-center align-top">
-                        <p className="m-0">
-                          {reportData.kota_sekolah}, {reportData.tanggal_cetak}
-                        </p>
-                        <p className="m-0">Wali Kelas</p>
-                        <div className="h-16"></div>
-                        <p className="font-bold underline uppercase m-0">
-                          {reportData.wali_kelas_nama}
-                        </p>
-                        <p className="m-0 text-slate-800">
-                          NIP. {formatNip(reportData.wali_kelas_nip)}
-                        </p>
-                      </td>
-                    </tr>
-                    <tr>
-                      <td colSpan={3} className="text-center align-top pt-6">
-                        <div className="inline-block min-w-[240px]">
-                          <p className="m-0">Mengetahui,</p>
-                          <p className="m-0">Kepala Sekolah</p>
-                          <div className="h-16"></div>
+                <div className="keep-together signatures-block">
+                  <table className="w-full text-xs mt-6 border-collapse print:mt-4 break-inside-avoid">
+                    <tbody>
+                      <tr className="break-inside-avoid">
+                        <td className="w-[45%] text-center align-top">
+                          <p className="m-0">Orang Tua/Wali</p>
+                          <div className="h-[55px]"></div>
+                          <p className="m-0 tracking-widest text-slate-500">
+                            ................................................
+                          </p>
+                        </td>
+                        <td className="w-[10%]"></td>
+                        <td className="w-[45%] text-center align-top">
+                          <p className="m-0">
+                            {reportData.kota_sekolah}, {reportData.tanggal_cetak}
+                          </p>
+                          <p className="m-0">Wali Kelas</p>
+                          <div className="h-[55px]"></div>
                           <p className="font-bold underline uppercase m-0">
-                            {reportData.kepsek_nama}
+                            {reportData.wali_kelas_nama}
                           </p>
                           <p className="m-0 text-slate-800">
-                            NIP. {formatNip(reportData.kepsek_nip)}
+                            NIP. {formatNip(reportData.wali_kelas_nip)}
                           </p>
-                        </div>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
+                        </td>
+                      </tr>
+                      <tr className="break-inside-avoid">
+                        <td colSpan={3} className="text-center align-top pt-5">
+                          <div className="inline-block min-w-[240px]">
+                            <p className="m-0">Mengetahui,</p>
+                            <p className="m-0">Kepala Sekolah</p>
+                            <div className="h-[55px]"></div>
+                            <p className="font-bold underline uppercase m-0">
+                              {reportData.kepsek_nama}
+                            </p>
+                            <p className="m-0 text-slate-800">
+                              NIP. {formatNip(reportData.kepsek_nip)}
+                            </p>
+                          </div>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           )}

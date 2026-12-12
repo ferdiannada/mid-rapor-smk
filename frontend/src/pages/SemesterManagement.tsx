@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Calendar,
   Plus,
@@ -10,11 +11,22 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { masterService } from '../services/master.service';
+import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { Semester } from '../types';
 import { M3Card, M3Button, M3TextField, M3Dialog } from '../components/m3';
 import { Skeleton } from '../components/common/Skeleton';
+import { GreetingCard, GreetingCardButton } from '../components/common/GreetingCard';
+import { getTieredSemesterMapping, getTieredSemesterShort, isFinalSemester } from '../utils/semester';
+
+const getDefaultAcademicYear = (): string => {
+  const now = new Date();
+  const year = now.getFullYear();
+  return now.getMonth() >= 6 ? `${year}/${year + 1}` : `${year - 1}/${year}`;
+};
 
 export const SemesterManagement: React.FC = () => {
+  const { activeSemester, refreshActiveSemester, syncActiveSemester } = useAuth();
   const [semesters, setSemesters] = useState<Semester[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isActivating, setIsActivating] = useState<string | null>(null);
@@ -25,7 +37,7 @@ export const SemesterManagement: React.FC = () => {
 
   // Modal create state
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [tahunAjaran, setTahunAjaran] = useState('2024/2025');
+  const [tahunAjaran, setTahunAjaran] = useState(() => getDefaultAcademicYear());
   const [semesterNum, setSemesterNum] = useState(1);
   const [jenisRapor, setJenisRapor] = useState('mid');
   const [isActive, setIsActive] = useState(false);
@@ -55,6 +67,12 @@ export const SemesterManagement: React.FC = () => {
     setMessage(null);
     try {
       const res = await masterService.activateSemester(id);
+      api.clearCache();
+      if (res.semester) {
+        syncActiveSemester(res.semester);
+      } else {
+        await refreshActiveSemester();
+      }
       setMessage({ type: 'success', text: res.message });
       await loadSemesters();
     } catch (err: any) {
@@ -93,6 +111,14 @@ export const SemesterManagement: React.FC = () => {
         jenis_rapor: jenisRapor,
         is_active: isActive,
       });
+      if (isActive) {
+        api.clearCache();
+        if (res.semester) {
+          syncActiveSemester(res.semester);
+        } else {
+          await refreshActiveSemester();
+        }
+      }
       setShowCreateModal(false);
       setMessage({ type: 'success', text: res.message });
       await loadSemesters();
@@ -105,31 +131,38 @@ export const SemesterManagement: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* M3 Header Banner */}
-      <div className="rounded-[28px] bg-m3-primary-container text-m3-on-primary-container p-6 sm:p-8 shadow-m3-elevation-1 border border-m3-primary/10">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5">
-          <div className="space-y-2 max-w-xl">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-m3-surface/70 text-m3-on-surface text-xs font-semibold">
-              <Calendar className="w-3.5 h-3.5 text-m3-primary" />
-              <span>Kalender Akademik</span>
-            </div>
-            <h1 className="text-xl sm:text-2xl md:text-3xl font-black tracking-tight">
-              Manajemen Semester & Tahun Ajaran
-            </h1>
-            <p className="text-xs sm:text-sm text-m3-on-primary-container/85 leading-relaxed">
-              Tentukan periode semester aktif yang digunakan sebagai rujukan seluruh pengisian nilai tengah semester (STS) dan pencetakan rapor.
-            </p>
-          </div>
+      <GreetingCard
+        badge="Kalender Akademik"
+        title="Manajemen Semester & Tahun Ajaran"
+        description="Tentukan periode dan jenis asesmen aktif (Tengah Semester / STS atau Akhir Semester / SAS) yang menjadi rujukan seluruh akun guru dan pencetakan rapor."
+        actions={
+          <GreetingCardButton
+            variant="primary"
+            icon={<Plus className="w-4 h-4" />}
+            onClick={() => {
+              if (activeSemester?.tahun_ajaran) {
+                setTahunAjaran(activeSemester.tahun_ajaran);
+              }
+              setShowCreateModal(true);
+            }}
+          >
+            Tambah Semester
+          </GreetingCardButton>
+        }
+      />
 
-          <div className="shrink-0">
-            <M3Button
-              variant="filled"
-              icon={<Plus className="w-4 h-4" />}
-              onClick={() => setShowCreateModal(true)}
-            >
-              Tambah Semester
-            </M3Button>
-          </div>
+      <div className="p-3.5 sm:p-4 rounded-2xl bg-m3-surface-container border border-m3-outline-variant/40 text-xs text-m3-on-surface-variant flex items-start gap-2.5">
+        <AlertCircle className="w-4 h-4 text-m3-primary shrink-0 mt-0.5" />
+        <div className="space-y-1 leading-relaxed">
+          <p>
+            Admin cukup membuat periode <strong className="text-m3-on-surface">Ganjil</strong> atau <strong className="text-m3-on-surface">Genap</strong> per Tahun Ajaran. Pada cetak rapor dan halaman guru, nomor semester otomatis berjenjang mengikuti tingkat kelas: <strong className="text-m3-on-surface">Ganjil (X: Sem. 1, XI: Sem. 3, XII: Sem. 5)</strong> dan <strong className="text-m3-on-surface">Genap (X: Sem. 2, XI: Sem. 4, XII: Sem. 6)</strong>.{' '}
+            <Link to="/settings/school" className="text-m3-primary font-bold hover:underline">
+              Atur format penomoran rapor
+            </Link>
+          </p>
+          <p>
+            Setiap periode (<strong className="text-m3-on-surface">Tengah Semester / STS</strong> dan <strong className="text-m3-on-surface">Akhir Semester / SAS</strong>) menyimpan nilai secara terpisah. Mengaktifkan periode baru otomatis memperbarui banner info pada seluruh akun guru tanpa menghapus data periode sebelumnya.
+          </p>
         </div>
       </div>
 
@@ -203,13 +236,22 @@ export const SemesterManagement: React.FC = () => {
                   <tr key={s.id} className="hover:bg-m3-surface-container/40 transition-colors">
                     <td className="py-3.5 px-5 font-bold font-mono text-sm">{s.tahun_ajaran}</td>
                     <td className="py-3.5 px-5">
-                      <span className="font-semibold">
-                        Semester {s.semester} ({s.semester === 1 ? 'Ganjil' : 'Genap'})
+                      <span className="font-bold block text-m3-on-surface">
+                        {getTieredSemesterShort(s.semester)}
+                      </span>
+                      <span className="text-[11px] text-m3-on-surface-variant font-medium">
+                        {getTieredSemesterMapping(s.semester)}
                       </span>
                     </td>
                     <td className="py-3.5 px-5">
-                      <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-m3-surface-container text-m3-on-surface-variant">
-                        {s.jenis_rapor === 'mid' ? 'Tengah Semester (STS)' : 'Akhir Semester (SAS)'}
+                      <span
+                        className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                          isFinalSemester(s)
+                            ? 'bg-violet-50 text-violet-900 border-violet-300'
+                            : 'bg-sky-50 text-sky-900 border-sky-300'
+                        }`}
+                      >
+                        {isFinalSemester(s) ? 'Akhir Semester (SAS)' : 'Tengah Semester (STS)'}
                       </span>
                     </td>
                     <td className="py-3.5 px-5">
@@ -281,24 +323,30 @@ export const SemesterManagement: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setSemesterNum(1)}
-                className={`py-2.5 px-3 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                className={`py-2.5 px-3 rounded-xl border text-xs font-bold transition cursor-pointer text-left ${
                   semesterNum === 1
                     ? 'border-m3-primary bg-m3-primary-container text-m3-on-primary-container'
                     : 'border-m3-outline-variant hover:bg-m3-surface-container'
                 }`}
               >
-                Semester 1 (Ganjil)
+                <span className="block">Semester Ganjil</span>
+                <span className="text-[10px] font-medium opacity-80 block mt-0.5">
+                  X: Sem. 1 • XI: Sem. 3 • XII: Sem. 5
+                </span>
               </button>
               <button
                 type="button"
                 onClick={() => setSemesterNum(2)}
-                className={`py-2.5 px-3 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                className={`py-2.5 px-3 rounded-xl border text-xs font-bold transition cursor-pointer text-left ${
                   semesterNum === 2
                     ? 'border-m3-primary bg-m3-primary-container text-m3-on-primary-container'
                     : 'border-m3-outline-variant hover:bg-m3-surface-container'
                 }`}
               >
-                Semester 2 (Genap)
+                <span className="block">Semester Genap</span>
+                <span className="text-[10px] font-medium opacity-80 block mt-0.5">
+                  X: Sem. 2 • XI: Sem. 4 • XII: Sem. 6
+                </span>
               </button>
             </div>
           </div>

@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useId } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -57,6 +57,7 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
   onPageSizeChange,
   className = '',
 }) => {
+  const selectId = useId();
   const safeCurrentPage = Math.min(Math.max(currentPage, 1), Math.max(totalPages, 1));
   const startIndex = totalItems === 0 ? 0 : pageSize <= 0 ? 1 : (safeCurrentPage - 1) * pageSize + 1;
   const endIndex = pageSize <= 0 ? totalItems : Math.min(safeCurrentPage * pageSize, totalItems);
@@ -74,11 +75,11 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
       {/* Left side: Rows per page and showing info */}
       <div className="flex flex-wrap items-center justify-center sm:justify-start gap-3 w-full sm:w-auto">
         <div className="flex items-center gap-2">
-          <label htmlFor="pagination-page-size" className="text-slate-500 font-medium whitespace-nowrap">
+          <label htmlFor={selectId} className="text-slate-500 font-medium whitespace-nowrap">
             Baris per halaman:
           </label>
           <select
-            id="pagination-page-size"
+            id={selectId}
             value={pageSize}
             onChange={(e) => onPageSizeChange(Number(e.target.value))}
             className="bg-white border border-slate-300 rounded-lg px-2.5 py-1 text-xs text-slate-800 font-semibold focus:outline-none focus:ring-2 focus:ring-m3-primary/30 cursor-pointer shadow-2xs"

@@ -15,13 +15,13 @@ import {
   Loader2,
   RefreshCw,
   X,
-  Layers,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
 import { isAbortError } from '../services/api';
 import { LearningObjective, TeachingAssignment, Rombel } from '../types';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
+import { GreetingCard, GreetingCardButton } from '../components/common/GreetingCard';
 
 export const resolveTingkat = (tingkat?: number, rombelName?: string): number => {
   if (tingkat && tingkat >= 10 && tingkat <= 13) return tingkat;
@@ -92,41 +92,48 @@ export const LearningObjectives: React.FC = () => {
     }, 5000);
   };
 
+  // Keep latest setSearchParams in a ref because React Router recreates it whenever location.search changes,
+  // which would otherwise re-trigger fetchSubjects and snap the selection back to initialQueryRef.
+  const setSearchParamsRef = useRef(setSearchParams);
+  useEffect(() => {
+    setSearchParamsRef.current = setSearchParams;
+  }, [setSearchParams]);
+
   // Capture initial URL selection once so clicking subjects does not trigger master-data refetch
   const initialQueryRef = useRef({
     subjectId: searchParams.get('subjectId'),
     tingkat: searchParams.get('tingkat') ? Number(searchParams.get('tingkat')) : undefined,
   });
 
-  const applyInitialSelection = useCallback(
-    (list: SubjectLevelItem[]) => {
-      if (list.length === 0) {
-        setSelectedKey('');
-        setSelectedSubjectId('');
-        setSelectedTingkat(10);
-        return;
-      }
+  const applyInitialSelection = useCallback((list: SubjectLevelItem[]) => {
+    if (list.length === 0) {
+      setSelectedKey('');
+      setSelectedSubjectId('');
+      setSelectedTingkat(10);
+      return;
+    }
 
-      const { subjectId: querySubId, tingkat: queryTingkat } = initialQueryRef.current;
+    const { subjectId: querySubId, tingkat: queryTingkat } = initialQueryRef.current;
 
-      let target: SubjectLevelItem | undefined;
-      if (querySubId && queryTingkat) {
-        target = list.find((it) => it.subjectId === querySubId && it.tingkat === queryTingkat);
-      }
-      if (!target && querySubId) {
-        target = list.find((it) => it.subjectId === querySubId);
-      }
-      if (!target) {
-        target = list[0];
-      }
+    let target: SubjectLevelItem | undefined;
+    if (querySubId && queryTingkat) {
+      target = list.find((it) => it.subjectId === querySubId && it.tingkat === queryTingkat);
+    }
+    if (!target && querySubId) {
+      target = list.find((it) => it.subjectId === querySubId);
+    }
+    if (!target) {
+      target = list[0];
+    }
 
-      setSelectedKey(target.key);
-      setSelectedSubjectId(target.subjectId);
-      setSelectedTingkat(target.tingkat);
-      setSearchParams({ subjectId: target.subjectId, tingkat: String(target.tingkat) }, { replace: true });
-    },
-    [setSearchParams]
-  );
+    setSelectedKey(target.key);
+    setSelectedSubjectId(target.subjectId);
+    setSelectedTingkat(target.tingkat);
+    setSearchParamsRef.current(
+      { subjectId: target.subjectId, tingkat: String(target.tingkat) },
+      { replace: true }
+    );
+  }, []);
 
   // 1. Fetch available subjects partitioned by class level (Tingkat) once per role
   useEffect(() => {
@@ -318,9 +325,11 @@ export const LearningObjectives: React.FC = () => {
   }, [selectedSubjectId, selectedTingkat, loadTps]);
 
   const handleSelectItem = (item: SubjectLevelItem) => {
+    if (item.key === selectedKey) return;
     setSelectedKey(item.key);
     setSelectedSubjectId(item.subjectId);
     setSelectedTingkat(item.tingkat);
+    setTps([]);
     setSearchParams({ subjectId: item.subjectId, tingkat: String(item.tingkat) }, { replace: true });
   };
 
@@ -410,33 +419,20 @@ export const LearningObjectives: React.FC = () => {
 
   return (
     <div className="space-y-6 max-w-full pb-16">
-      {/* Header Banner */}
-      <div className="rounded-[28px] bg-m3-primary-container text-m3-on-primary-container p-6 sm:p-8 border border-m3-primary/10 shadow-xs">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          <div className="space-y-2 max-w-2xl">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-m3-surface text-m3-primary text-xs font-bold shadow-xs">
-              <Target className="w-3.5 h-3.5" />
-              <span>Kurikulum Merdeka SMK</span>
-            </div>
-            <h1 className="text-xl sm:text-2xl md:text-3xl font-black tracking-tight">
-              Tujuan Pembelajaran (CP & TP)
-            </h1>
-            <p className="text-xs sm:text-sm text-m3-on-primary-container/85 leading-relaxed">
-              Daftar mata pelajaran dipisahkan per tingkat kelas (Kelas 10 Fase E, Kelas 11 Fase F, Kelas 12 Fase F). Tujuan Pembelajaran berlaku terpadu untuk semua rombel di tingkat kelas yang sama, tanpa perlu duplikasi input.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2.5 flex-wrap shrink-0">
-            <M3Button
-              variant="tonal"
-              onClick={() => navigate('/grades/input')}
-              icon={<ArrowRight className="w-4 h-4" />}
-            >
-              Lanjut ke Input Nilai
-            </M3Button>
-          </div>
-        </div>
-      </div>
+      <GreetingCard
+        badge="Kurikulum Merdeka SMK"
+        title="Tujuan Pembelajaran (CP & TP)"
+        description="Daftar mata pelajaran dipisahkan per tingkat kelas (Kelas 10 Fase E, Kelas 11 Fase F, Kelas 12 Fase F). Tujuan Pembelajaran berlaku terpadu untuk semua rombel di tingkat kelas yang sama, tanpa perlu duplikasi input."
+        actions={
+          <GreetingCardButton
+            variant="primary"
+            onClick={() => navigate('/grades/input')}
+            icon={<ArrowRight className="w-4 h-4" />}
+          >
+            Lanjut ke Input Nilai
+          </GreetingCardButton>
+        }
+      />
 
       {/* Status Banner */}
       {statusBanner && (

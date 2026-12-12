@@ -19,6 +19,7 @@ export interface User {
   is_initial_password: boolean;
   avatar_url?: string;
   wali_kelas_rombel?: RombelInfo | null;
+  wali_kelas_rombels?: RombelInfo[];
   k3_assignments?: K3Assignment[];
   is_k3?: boolean;
   is_pkl_pembimbing?: boolean;
@@ -104,7 +105,7 @@ export interface Semester {
   id: string;
   tahun_ajaran: string;
   semester: number; // 1 = Ganjil, 2 = Genap
-  jenis_rapor: string; // 'mid' | 'akhir'
+  jenis_rapor: string; // 'mid' | 'final' | 'akhir'
   is_active: boolean;
   created_at?: string;
   updated_at?: string;
@@ -214,6 +215,22 @@ export interface StudentGrade {
   tp_scores: TPScore[];
 }
 
+export interface TeamTeachingTeacher {
+  guru_id: string;
+  guru_name: string;
+  has_submitted: boolean;
+  is_current_user: boolean;
+  jam_per_minggu: number;
+}
+
+export interface TeamTeachingStatus {
+  is_team_teaching: boolean;
+  total_teachers: number;
+  submitted_teachers: number;
+  is_complete: boolean;
+  teachers: TeamTeachingTeacher[];
+}
+
 export interface GradeSheetResponse {
   status: string;
   semester: Semester;
@@ -221,12 +238,14 @@ export interface GradeSheetResponse {
   subject: Subject;
   learning_objectives: LearningObjective[];
   students: StudentGrade[];
+  team_teaching?: TeamTeachingStatus;
 }
 
 export interface BatchSaveGradesPayload {
   rombel_id: string;
   subject_id: string;
   semester_id?: string;
+  guru_id?: string;
   grades: {
     student_id: string;
     tp_scores: { learning_objective_id: string; nilai: number }[];
@@ -246,6 +265,7 @@ export interface SubjectRecapItem {
 export interface StudentSubjectGrade {
   nilai_akhir: number;
   deskripsi_capaian: string;
+  is_locked?: boolean;
 }
 
 export interface StudentRecapRow {
@@ -288,6 +308,48 @@ export interface ExtracurricularItem {
   predikat: string; // 'Sangat Baik' | 'Baik' | 'Cukup'
   keterangan: string;
   created_at?: string;
+}
+
+export interface ExtracurricularMaster {
+  id: string;
+  nama: string;
+  kategori: string;
+  pembina_id?: string;
+  pembina?: User;
+  deskripsi?: string;
+  is_active: boolean;
+  member_count?: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ExtracurricularMemberItem {
+  id: string;
+  extracurricular_id: string;
+  student_id: string;
+  student_name: string;
+  nisn: string;
+  nis?: string;
+  jenis_kelamin?: string;
+  rombel_id: string;
+  rombel_name: string;
+  tingkat: number;
+  predikat: string;
+  keterangan: string;
+  updated_at?: string;
+}
+
+export interface RombelExtracurricularViewItem {
+  student_id: string;
+  student_name: string;
+  nisn: string;
+  ekskul_id: string;
+  nama_ekskul: string;
+  kategori: string;
+  pembina_name: string;
+  predikat: string;
+  keterangan: string;
+  is_final: boolean;
 }
 
 export interface WaliNoteItem {
@@ -411,6 +473,7 @@ export interface StudentReportData {
   tahun_ajaran: string;
   semester: string;
   jenis_rapor: string;
+  jenis_rapor_code?: string;
   fase: string;
   kelas: string;
   student: Student;
@@ -432,11 +495,88 @@ export interface GradeProgressItem {
   rombel_name: string;
   subject_id: string;
   subject_name: string;
+  guru_ids?: string[];
   guru_name: string;
   total_students: number;
   graded_students: number;
   percentage: number;
   is_complete: boolean;
+  is_team_teaching?: boolean;
+  my_graded_students?: number;
+  my_percentage?: number;
+  my_is_complete?: boolean;
+}
+
+export type GradeProgressScope = 'admin' | 'guru' | 'wali_kelas';
+
+export interface GradeProgressResponse {
+  scope?: GradeProgressScope;
+  progress: GradeProgressItem[];
+  my_progress?: GradeProgressItem[];
+  wali_progress?: GradeProgressItem[];
+}
+
+export interface StudentTranscriptGrade {
+  subject_id: string;
+  subject_nama: string;
+  kelompok: string;
+  kelompok_nama: string;
+  urutan: number;
+  nilai_akhir: number;
+  deskripsi_capaian: string;
+  is_locked: boolean;
+}
+
+export interface StudentTranscriptAttendance {
+  sakit: number;
+  izin: number;
+  tanpa_keterangan: number;
+  total: number;
+}
+
+export interface StudentTranscriptEkskul {
+  nama_ekskul: string;
+  predikat: string;
+  keterangan: string;
+}
+
+export interface StudentTranscriptPkl {
+  dudika_nama: string;
+  nilai_akhir: number;
+  deskripsi_capaian: string;
+}
+
+export interface StudentTranscriptPeriod {
+  semester_id: string;
+  tahun_ajaran: string;
+  semester: number;
+  jenis_rapor: string; // 'mid' | 'final'
+  jenis_rapor_label: string;
+  is_active: boolean;
+  rombel_id: string;
+  rombel_name: string;
+  tingkat: number;
+  fase: string;
+  semester_ke: number; // 1..6
+  semester_display: string;
+  average_score: number;
+  graded_subject_count: number;
+  grades: StudentTranscriptGrade[];
+  attendance: StudentTranscriptAttendance | null;
+  wali_note: string;
+  extracurriculars: StudentTranscriptEkskul[];
+  pkl?: StudentTranscriptPkl | null;
+}
+
+export interface StudentTranscriptData {
+  student: Student;
+  current_rombel: Rombel | null;
+  school_name: string;
+  semester_format: string;
+  total_periods: number;
+  overall_average: number;
+  completed_semesters: number[];
+  periods: StudentTranscriptPeriod[];
 }
 
 // ==================== Modul PKL & K3 Types ====================

@@ -49,6 +49,7 @@ const previewSemesterLabel = (tingkat: 10 | 11 | 12, semester: 1 | 2, format: Se
   return `${num} (${semester === 1 ? 'Ganjil' : 'Genap'})`;
 };
 import { Skeleton } from '../components/common/Skeleton';
+import { GreetingCard, GreetingCardButton } from '../components/common/GreetingCard';
 
 export const SchoolSettings: React.FC = () => {
   const [isLoading, setIsLoading] = useState(true);
@@ -264,42 +265,28 @@ export const SchoolSettings: React.FC = () => {
 
   return (
     <div className="space-y-6 max-w-5xl mx-auto pb-12">
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <div className="w-10 h-10 rounded-2xl bg-m3-primary/10 text-m3-primary flex items-center justify-center shrink-0">
-              <Building2 className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-xl sm:text-2xl font-black text-m3-on-surface tracking-tight">
-                Identitas Sekolah
-              </h1>
-              <p className="text-xs text-m3-on-surface-variant">
-                Pengelolaan data identitas sekolah, logo, kop surat, dan informasi penandatanganan untuk cetak rapor.
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {hasUnsavedChanges && (
-            <M3Chip
-              className="border-amber-300 bg-amber-50 text-amber-950 font-medium text-xs cursor-default"
+      <GreetingCard
+        badge="Profil Lembaga • Kurikulum Merdeka"
+        title="Identitas Sekolah"
+        description="Pengelolaan data identitas sekolah, logo, kop surat, dan informasi penandatanganan untuk cetak rapor resmi."
+        actions={
+          <div className="flex items-center gap-2 flex-wrap">
+            {hasUnsavedChanges && (
+              <span className="bg-amber-400/20 text-amber-200 border border-amber-300/30 px-3 py-1 rounded-full text-xs font-semibold backdrop-blur-xs">
+                Perubahan belum disimpan
+              </span>
+            )}
+            <GreetingCardButton
+              variant="primary"
+              onClick={handleSubmit}
+              disabled={isSaving}
+              icon={isSaving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
             >
-              Perubahan belum disimpan
-            </M3Chip>
-          )}
-          <M3Button
-            type="button"
-            onClick={handleSubmit}
-            disabled={isSaving}
-            icon={isSaving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-          >
-            {isSaving ? 'Menyimpan...' : 'Simpan Perubahan'}
-          </M3Button>
-        </div>
-      </div>
+              {isSaving ? 'Menyimpan...' : 'Simpan Perubahan'}
+            </GreetingCardButton>
+          </div>
+        }
+      />
 
       {/* Notifications */}
       {errorMsg && (
@@ -589,7 +576,7 @@ export const SchoolSettings: React.FC = () => {
           <div className="flex items-center gap-2 border-b border-m3-outline-variant/30 pb-2.5">
             <Layers className="w-4 h-4 text-m3-primary" />
             <h2 className="text-xs font-bold text-m3-on-surface uppercase tracking-wider">
-              Format Teks Kop Surat Rapor
+              Data Kop Surat Rapor
             </h2>
           </div>
 

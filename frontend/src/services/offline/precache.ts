@@ -89,23 +89,34 @@ export async function downloadOfflineWorkspaceData(
       tasks.push(async () => {
         const sheet = await gradeService.getGradeSheet(assign.rombel_id, assign.subject_id);
         if (sheet) {
-          await saveMasterCache(`grade_sheet:${assign.rombel_id}:${assign.subject_id}`, sheet);
+          const semScope = sheet.semester?.id || 'active';
+          await saveMasterCache(`grade_sheet:${semScope}:${assign.rombel_id}:${assign.subject_id}`, sheet);
         }
       });
     }
 
-    if (user.wali_kelas_rombel?.id) {
-      const waliRombelId = user.wali_kelas_rombel.id;
+    const targetWaliRombels =
+      user.wali_kelas_rombels && user.wali_kelas_rombels.length > 0
+        ? user.wali_kelas_rombels
+        : user.wali_kelas_rombel
+        ? [user.wali_kelas_rombel]
+        : [];
+
+    for (const rb of targetWaliRombels) {
+      if (!rb?.id) continue;
+      const waliRombelId = rb.id;
       tasks.push(async () => {
         const attRes = await gradeService.getAttendance(waliRombelId);
         if (attRes?.attendances) {
-          await saveMasterCache(`attendance:${waliRombelId}`, attRes.attendances);
+          const semScope = attRes.semester?.id || 'active';
+          await saveMasterCache(`attendance:${semScope}:${waliRombelId}`, attRes.attendances);
         }
       });
       tasks.push(async () => {
         const notesRes = await gradeService.getWaliNotes(waliRombelId);
         if (notesRes?.notes) {
-          await saveMasterCache(`notes:${waliRombelId}`, notesRes.notes);
+          const semScope = notesRes.semester?.id || 'active';
+          await saveMasterCache(`notes:${semScope}:${waliRombelId}`, notesRes.notes);
         }
       });
     }

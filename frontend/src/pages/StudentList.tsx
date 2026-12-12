@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Users,
   Search,
@@ -13,6 +14,7 @@ import {
   ShieldCheck,
   Info,
   Filter,
+  History,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
@@ -22,6 +24,7 @@ import { SearchableRombelSelect } from '../components/common/SearchableRombelSel
 import { M3Card, M3Button, M3Chip, M3TextField, M3Dialog } from '../components/m3';
 import { Skeleton } from '../components/common/Skeleton';
 import { PaginationBar } from '../components/common/PaginationBar';
+import { GreetingCard, GreetingCardButton } from '../components/common/GreetingCard';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 export const StudentList: React.FC = () => {
@@ -352,32 +355,22 @@ export const StudentList: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-m3-outline-variant/20">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-m3-on-surface">
-              Data Peserta Didik
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-m3-secondary-container text-m3-on-secondary-container">
-              Kurikulum Merdeka
-            </span>
-          </div>
-          <p className="text-xs text-m3-on-surface-variant mt-0.5">
-            Pengelolaan data siswa per rombongan belajar terintegrasi Dapodik.
-          </p>
-        </div>
-
-        {isAdmin && (
-          <M3Button
-            variant="filled"
-            icon={<Plus className="w-4 h-4" />}
-            onClick={handleOpenAddModal}
-          >
-            Tambah Siswa Manual
-          </M3Button>
-        )}
-      </div>
+      <GreetingCard
+        badge="Kurikulum Merdeka • Dapodik Sync & Mandiri"
+        title="Data Peserta Didik"
+        description="Pengelolaan data siswa per rombongan belajar terintegrasi Dapodik dan penambahan siswa secara manual."
+        actions={
+          isAdmin ? (
+            <GreetingCardButton
+              variant="primary"
+              icon={<Plus className="w-4 h-4" />}
+              onClick={handleOpenAddModal}
+            >
+              Tambah Siswa Manual
+            </GreetingCardButton>
+          ) : undefined
+        }
+      />
 
       {/* Rombel Selector & Filter Toolbar (M3 Card) */}
       <M3Card variant="outlined" className="p-4 space-y-3">
@@ -512,7 +505,7 @@ export const StudentList: React.FC = () => {
                     <th className="py-2.5 px-4 font-bold text-center">L/P</th>
                     <th className="py-2.5 px-4 font-bold">Tempat, Tanggal Lahir</th>
                     <th className="py-2.5 px-4 font-bold text-center">Sumber Data</th>
-                    {isAdmin && <th className="py-2.5 px-4 font-bold text-center">Aksi Pengelolaan</th>}
+                    <th className="py-2.5 px-4 font-bold text-center">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-m3-outline-variant/10 text-m3-on-surface">
@@ -565,39 +558,50 @@ export const StudentList: React.FC = () => {
                           <span className="text-[11px] text-m3-outline font-medium">Dapodik</span>
                         )}
                       </td>
-                      {isAdmin && (
-                        <td className="py-2.5 px-4 text-center">
-                          <div className="flex items-center justify-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleOpenEditModal(s)}
-                              className="p-1.5 text-m3-primary hover:bg-m3-primary-container/40 rounded-full transition cursor-pointer"
-                              title="Edit Data Siswa"
-                              aria-label={`Edit ${s.name}`}
-                            >
-                              <Edit2 className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleOpenTransferModal(s)}
-                              className="p-1.5 text-amber-700 hover:bg-amber-100 rounded-full transition cursor-pointer"
-                              title="Pindah Rombel"
-                              aria-label={`Pindahkan rombel ${s.name}`}
-                            >
-                              <ArrowRightLeft className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleOpenDeleteModal(s)}
-                              className="p-1.5 text-m3-error hover:bg-m3-error-container/40 rounded-full transition cursor-pointer"
-                              title="Hapus / Nonaktifkan"
-                              aria-label={`Hapus atau nonaktifkan ${s.name}`}
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </td>
-                      )}
+                      <td className="py-2.5 px-4 text-center">
+                        <div className="flex items-center justify-center gap-1">
+                          <Link
+                            to={`/students/${s.id}/history`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-m3-primary hover:bg-m3-primary-container/50 rounded-full transition"
+                            title="Lihat Riwayat Nilai Semester 1-6"
+                            aria-label={`Riwayat nilai semester 1 sampai 6 ${s.name}`}
+                          >
+                            <History className="w-3.5 h-3.5" />
+                            <span>Riwayat</span>
+                          </Link>
+                          {isAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditModal(s)}
+                                className="p-1.5 text-m3-primary hover:bg-m3-primary-container/40 rounded-full transition cursor-pointer"
+                                title="Edit Data Siswa"
+                                aria-label={`Edit ${s.name}`}
+                              >
+                                <Edit2 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenTransferModal(s)}
+                                className="p-1.5 text-amber-700 hover:bg-amber-100 rounded-full transition cursor-pointer"
+                                title="Pindah Rombel"
+                                aria-label={`Pindahkan rombel ${s.name}`}
+                              >
+                                <ArrowRightLeft className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenDeleteModal(s)}
+                                className="p-1.5 text-m3-error hover:bg-m3-error-container/40 rounded-full transition cursor-pointer"
+                                title="Hapus / Nonaktifkan"
+                                aria-label={`Hapus atau nonaktifkan ${s.name}`}
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
                     </tr>
                   ))}
                 </tbody>

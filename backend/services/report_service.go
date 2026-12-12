@@ -40,6 +40,7 @@ type StudentReportData struct {
 	TahunAjaran      string                         `json:"tahun_ajaran"`
 	Semester         string                         `json:"semester"`
 	JenisRapor       string                         `json:"jenis_rapor"`
+	JenisRaporCode   string                         `json:"jenis_rapor_code"`
 	Fase             string                         `json:"fase"`
 	Kelas            string                         `json:"kelas"`
 	Student          models.Student                 `json:"student"`
@@ -54,6 +55,7 @@ type StudentReportData struct {
 	Attendance       *models.Attendance             `json:"attendance"`
 	Extracurricular  []models.Extracurricular       `json:"extracurricular"`
 	WaliNote         *models.WaliKelasNote          `json:"wali_note"`
+	Density          string                         `json:"density,omitempty"`
 }
 
 type ReportGradeGroup struct {
@@ -74,15 +76,28 @@ type ReportSubjectGrade struct {
 }
 
 type GradeProgressItem struct {
-	RombelID         string  `json:"rombel_id"`
-	RombelName       string  `json:"rombel_name"`
-	SubjectID        string  `json:"subject_id"`
-	SubjectName      string  `json:"subject_name"`
-	GuruName         string  `json:"guru_name"`
-	TotalStudents    int     `json:"total_students"`
-	GradedStudents   int     `json:"graded_students"`
-	Percentage       float64 `json:"percentage"`
-	IsComplete       bool    `json:"is_complete"`
+	RombelID         string   `json:"rombel_id"`
+	RombelName       string   `json:"rombel_name"`
+	SubjectID        string   `json:"subject_id"`
+	SubjectName      string   `json:"subject_name"`
+	GuruIDs          []string `json:"guru_ids,omitempty"`
+	GuruName         string   `json:"guru_name"`
+	TotalStudents    int      `json:"total_students"`
+	GradedStudents   int      `json:"graded_students"`
+	Percentage       float64  `json:"percentage"`
+	IsComplete       bool     `json:"is_complete"`
+	IsTeamTeaching   bool     `json:"is_team_teaching,omitempty"`
+	MyGradedStudents *int     `json:"my_graded_students,omitempty"`
+	MyPercentage     *float64 `json:"my_percentage,omitempty"`
+	MyIsComplete     *bool    `json:"my_is_complete,omitempty"`
+}
+
+// ScopedGradeProgress separates school-wide, personal teaching, and homeroom progress by role.
+type ScopedGradeProgress struct {
+	Scope        string              `json:"scope"`
+	Progress     []GradeProgressItem `json:"progress"`
+	MyProgress   []GradeProgressItem `json:"my_progress"`
+	WaliProgress []GradeProgressItem `json:"wali_progress"`
 }
 
 type ReportService struct{}
@@ -342,26 +357,44 @@ func (s *ReportService) DiscoverRombelSubjectsWithGradedIDs(
 		return nil, err
 	}
 
-	discoveredMap := make(map[string]DiscoveredSubject)
-	var discoveredList []DiscoveredSubject
+	subjectTeachersMap := make(map[string][]string)
+	subjectModelMap := make(map[string]models.Subject)
+	var subjectOrder []string
 
 	for _, a := range assignments {
 		subj, ok := masterByID[a.SubjectID]
 		if !ok || subj.ID == "" {
 			continue
 		}
-		if _, exists := discoveredMap[subj.ID]; !exists {
-			guruName := ""
-			if a.Guru != nil {
-				guruName = a.Guru.Name
-			}
-			item := DiscoveredSubject{
-				Subject:  subj,
-				GuruNama: guruName,
-			}
-			discoveredMap[subj.ID] = item
-			discoveredList = append(discoveredList, item)
+		if _, seen := subjectModelMap[subj.ID]; !seen {
+			subjectModelMap[subj.ID] = subj
+			subjectOrder = append(subjectOrder, subj.ID)
 		}
+		if a.Guru != nil && a.Guru.Name != "" {
+			name := strings.TrimSpace(a.Guru.Name)
+			exists := false
+			for _, existingName := range subjectTeachersMap[subj.ID] {
+				if existingName == name {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				subjectTeachersMap[subj.ID] = append(subjectTeachersMap[subj.ID], name)
+			}
+		}
+	}
+
+	discoveredMap := make(map[string]DiscoveredSubject, len(subjectOrder))
+	var discoveredList []DiscoveredSubject
+
+	for _, sID := range subjectOrder {
+		item := DiscoveredSubject{
+			Subject:  subjectModelMap[sID],
+			GuruNama: strings.Join(subjectTeachersMap[sID], " / "),
+		}
+		discoveredMap[sID] = item
+		discoveredList = append(discoveredList, item)
 	}
 
 	// 3. Ambil mapel dari nilai yang telah diinput untuk rombel dan semester aktif
@@ -485,8 +518,16 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 		}
 
 		if g, exists := gradeMap[ds.Subject.ID]; exists {
-			item.NilaiAkhir = g.NilaiAkhir
-			item.DeskripsiCapaian = g.DeskripsiCapaian
+			if g.IsLocked || !g.IsComplete {
+				item.NilaiAkhir = 0
+				item.DeskripsiCapaian = g.DeskripsiCapaian
+				if item.DeskripsiCapaian == "" {
+					item.DeskripsiCapaian = "Penilaian belum lengkap (menunggu input dari seluruh guru pengampu)."
+				}
+			} else {
+				item.NilaiAkhir = g.NilaiAkhir
+				item.DeskripsiCapaian = g.DeskripsiCapaian
+			}
 		} else {
 			item.NilaiAkhir = 0
 			item.DeskripsiCapaian = "Belum dilakukan penilaian capaian pembelajaran."
@@ -499,9 +540,30 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 	var att models.Attendance
 	db.Where("student_id = ? AND semester_id = ?", student.ID, sem.ID).First(&att)
 
-	// 9. Get Extracurriculars
+	// 9. Get Extracurriculars (prefer cross-rombel extracurricular_members, fall back to legacy table)
 	ekskul := make([]models.Extracurricular, 0)
-	db.Where("student_id = ? AND semester_id = ?", student.ID, sem.ID).Find(&ekskul)
+	var ekskulMembers []models.ExtracurricularMember
+	if err := db.Preload("Extracurricular").
+		Where("student_id = ? AND semester_id = ?", student.ID, sem.ID).
+		Find(&ekskulMembers).Error; err == nil && len(ekskulMembers) > 0 {
+		for _, em := range ekskulMembers {
+			nama := "Ekstrakurikuler"
+			if em.Extracurricular != nil && em.Extracurricular.Nama != "" {
+				nama = em.Extracurricular.Nama
+			}
+			ekskul = append(ekskul, models.Extracurricular{
+				ID:         em.ID,
+				StudentID:  em.StudentID,
+				SemesterID: em.SemesterID,
+				NamaEkskul: nama,
+				Predikat:   em.Predikat,
+				Keterangan: em.Keterangan,
+			})
+		}
+	}
+	if len(ekskul) == 0 {
+		db.Where("student_id = ? AND semester_id = ?", student.ID, sem.ID).Find(&ekskul)
+	}
 
 	// 10. Get Wali Note
 	var waliNote models.WaliKelasNote
@@ -603,11 +665,18 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 	bulanIndo := []string{"", "Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"}
 	tanggalCetak := fmt.Sprintf("%d %s %d", now.Day(), bulanIndo[now.Month()], now.Year())
 	if hasSchoolProfile {
-		if sem.JenisRapor == "mid" && schoolProfile.TanggalRaporPTS != "" {
-			tanggalCetak = schoolProfile.TanggalRaporPTS
-		} else if sem.JenisRapor == "akhir" && schoolProfile.TanggalRaporPAS != "" {
+		if sem.IsFinal() && schoolProfile.TanggalRaporPAS != "" {
 			tanggalCetak = schoolProfile.TanggalRaporPAS
+		} else if !sem.IsFinal() && schoolProfile.TanggalRaporPTS != "" {
+			tanggalCetak = schoolProfile.TanggalRaporPTS
 		}
+	}
+
+	jenisRaporLabel := "Laporan Hasil Penilaian Tengah Semester (PTS / STS)"
+	jenisRaporCode := "mid"
+	if sem.IsFinal() {
+		jenisRaporLabel = "Laporan Hasil Penilaian Akhir Semester (PAS / SAS)"
+		jenisRaporCode = "final"
 	}
 
 	preloadedSubjectGroups, _ := GetCachedSubjectGroups(db)
@@ -633,7 +702,8 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 		LogoKanan:        logoKanan,
 		TahunAjaran:      sem.TahunAjaran,
 		Semester:         semesterText,
-		JenisRapor:       "Laporan Hasil Penilaian Tengah Semester (PTS / STS)",
+		JenisRapor:       jenisRaporLabel,
+		JenisRaporCode:   jenisRaporCode,
 		Fase:             fase,
 		Kelas:            rombel.Name,
 		Student:          student,
@@ -657,17 +727,67 @@ var (
 	parsedReportTmplOnce sync.Once
 )
 
+func sanitizeCSSContent(s string) string {
+	replacer := strings.NewReplacer(
+		"\\", "",
+		"\"", "",
+		"\r", " ",
+		"\n", " ",
+		"<", "",
+		">", "",
+		"{", "",
+		"}", "",
+		";", "",
+	)
+	return strings.TrimSpace(replacer.Replace(s))
+}
+
 func getCompiledReportTemplate() (*template.Template, error) {
 	parsedReportTmplOnce.Do(func() {
 		htmlTmpl := `<!DOCTYPE html>
 <html lang="id">
 <head>
   <meta charset="UTF-8">
-  <title>Rapor Mid Semester - {{.Student.Name}}</title>
+  <title></title>
   <style>
     @page {
       size: A4 portrait;
-      margin: 12mm 15mm 12mm 15mm;
+      margin: 12mm 15mm 15mm 15mm;
+      @top-left {
+        content: "";
+      }
+      @top-center {
+        content: "";
+      }
+      @top-right {
+        content: "";
+      }
+      @bottom-left {
+        content: {{safeCSSFooter .Student.Name .Kelas}};
+        font-family: 'Times New Roman', Times, serif;
+        font-size: 8.5pt;
+        color: #555;
+      }
+      @bottom-center {
+        content: "";
+      }
+      @bottom-right {
+        content: "Halaman " counter(page) " dari " counter(pages);
+        font-family: 'Times New Roman', Times, serif;
+        font-size: 8.5pt;
+        color: #555;
+      }
+    }
+    @page :first {
+      @top-left {
+        content: "";
+      }
+      @top-center {
+        content: "";
+      }
+      @top-right {
+        content: none;
+      }
     }
     * {
       box-sizing: border-box;
@@ -676,8 +796,8 @@ func getCompiledReportTemplate() (*template.Template, error) {
     }
     body {
       font-family: 'Times New Roman', Times, serif;
-      font-size: 11pt;
-      line-height: 1.35;
+      font-size: 10.5pt;
+      line-height: 1.38;
       color: #111;
       margin: 0;
       padding: 0;
@@ -685,18 +805,18 @@ func getCompiledReportTemplate() (*template.Template, error) {
     }
     .header-kop {
       border-bottom: 3px double #000;
-      padding-bottom: 8px;
-      margin-bottom: 14px;
+      padding-bottom: 6px;
+      margin-bottom: 8px;
     }
-    .header-kop .doc-title-main {
+    .header-kop .kop-line-1 {
       margin: 0;
-      font-size: 13pt;
+      font-size: 11pt;
       font-weight: bold;
       text-transform: uppercase;
       letter-spacing: 0.5px;
       line-height: 1.25;
     }
-    .header-kop .doc-title-sub {
+    .header-kop .kop-line-2 {
       margin: 1px 0 0 0;
       font-size: 11pt;
       font-weight: bold;
@@ -704,9 +824,17 @@ func getCompiledReportTemplate() (*template.Template, error) {
       letter-spacing: 0.4px;
       line-height: 1.2;
     }
+    .header-kop .kop-line-3 {
+      margin: 1px 0 0 0;
+      font-size: 10pt;
+      font-weight: bold;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      line-height: 1.2;
+    }
     .header-kop .school-name {
       margin: 2px 0 0 0;
-      font-size: 12pt;
+      font-size: 12.5pt;
       font-weight: bold;
       text-transform: uppercase;
       letter-spacing: 0.5px;
@@ -714,29 +842,42 @@ func getCompiledReportTemplate() (*template.Template, error) {
     }
     .header-kop p {
       margin: 2px 0 0 0;
-      font-size: 9pt;
+      font-size: 8.5pt;
       font-style: normal;
       line-height: 1.25;
     }
     .student-info {
       width: 100%;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
       font-size: 10pt;
       border-collapse: collapse;
+      page-break-inside: avoid;
+      break-inside: avoid;
     }
     .student-info td {
-      padding: 2px 4px;
+      padding: 2.5px 4px;
       vertical-align: top;
     }
     table.data-table {
       width: 100%;
       border-collapse: collapse;
       margin-bottom: 12px;
-      font-size: 10pt;
+      font-size: 9.5pt;
+      page-break-inside: auto;
+      break-inside: auto;
+    }
+    table.data-table thead {
+      display: table-header-group !important;
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
+    }
+    table.data-table tbody tr {
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
     }
     table.data-table th, table.data-table td {
       border: 1px solid #333;
-      padding: 5px 6px;
+      padding: 5px 6.5px;
       vertical-align: top;
     }
     table.data-table th {
@@ -744,21 +885,41 @@ func getCompiledReportTemplate() (*template.Template, error) {
       font-weight: bold;
       text-align: center;
     }
+    tr.group-header-row {
+      background-color: #f2f4f7;
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
+      page-break-after: avoid !important;
+      break-after: avoid !important;
+    }
     .text-center { text-align: center; }
     .text-bold { font-weight: bold; }
     .section-title {
-      font-size: 10.5pt;
+      font-size: 10pt;
       font-weight: bold;
       margin-top: 10px;
       margin-bottom: 4px;
       text-transform: uppercase;
+      page-break-after: avoid !important;
+      break-after: avoid !important;
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
+    }
+    .keep-together {
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
     }
     .signatures {
       width: 100%;
-      margin-top: 25px;
+      margin-top: 22px;
       border-collapse: collapse;
-      font-size: 10pt;
-      page-break-inside: avoid;
+      font-size: 9.5pt;
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
+    }
+    .signatures tr {
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
     }
     .signatures td {
       text-align: center;
@@ -766,7 +927,7 @@ func getCompiledReportTemplate() (*template.Template, error) {
       padding: 0 5px;
     }
     .sig-space {
-      height: 60px;
+      height: 55px;
     }
     .sig-name {
       font-weight: bold;
@@ -776,7 +937,7 @@ func getCompiledReportTemplate() (*template.Template, error) {
 </head>
 <body>
 
-  <!-- KOP SURAT / HEADER LAPORAN -->
+  <!-- KOP SURAT (DARI IDENTITAS SEKOLAH) -->
   <div class="header-kop">
     <table style="width: 100%; border-collapse: collapse; margin-bottom: 2px;">
       <tr>
@@ -786,11 +947,9 @@ func getCompiledReportTemplate() (*template.Template, error) {
         </td>
         {{end}}
         <td style="text-align: center; vertical-align: middle;">
-          {{if .KopBaris1}}<div style="font-size: 11pt; font-weight: bold; text-transform: uppercase;">{{.KopBaris1}}</div>{{end}}
-          {{if .KopBaris2}}<div style="font-size: 11pt; font-weight: bold; text-transform: uppercase;">{{.KopBaris2}}</div>{{end}}
-          {{if .KopBaris3}}<div style="font-size: 10pt; font-weight: bold; text-transform: uppercase;">{{.KopBaris3}}</div>{{end}}
-          <div class="doc-title-main">LAPORAN HASIL BELAJAR PESERTA DIDIK</div>
-          <div class="doc-title-sub">KURIKULUM MERDEKA</div>
+          {{if .KopBaris1}}<div class="kop-line-1">{{.KopBaris1}}</div>{{end}}
+          {{if .KopBaris2}}<div class="kop-line-2">{{.KopBaris2}}</div>{{end}}
+          {{if .KopBaris3}}<div class="kop-line-3">{{.KopBaris3}}</div>{{end}}
           <div class="school-name">{{.SekolahNama}}</div>
           <p>{{cleanAddress .SekolahAlamat .SekolahKecamatan .SekolahKabupaten .SekolahProvinsi .SekolahKodePos}}</p>
           {{$kontak := formatKontakKop .SekolahTelepon .SekolahEmail .SekolahWebsite .SekolahNPSN .SekolahNSS}}
@@ -851,13 +1010,13 @@ func getCompiledReportTemplate() (*template.Template, error) {
         <th style="width: 5%;">No</th>
         <th style="width: 32%;">Mata Pelajaran</th>
         <th style="width: 10%;">Nilai Akhir</th>
-        <th style="width: 53%;">Capaian Kompetensi Tengah Semester</th>
+        <th style="width: 53%;">{{if eq .JenisRaporCode "final"}}Capaian Kompetensi Akhir Semester{{else}}Capaian Kompetensi Tengah Semester{{end}}</th>
       </tr>
     </thead>
     <tbody>
       {{if .GroupedGrades}}
         {{range .GroupedGrades}}
-        <tr style="background-color: #f2f4f7;">
+        <tr class="group-header-row" style="background-color: #f2f4f7;">
           <td colspan="4" style="font-weight: bold; font-size: 9.5pt; padding: 5px 8px; text-transform: uppercase; letter-spacing: 0.3px;">
             {{.NamaKelompok}}
           </td>
@@ -895,104 +1054,110 @@ func getCompiledReportTemplate() (*template.Template, error) {
   </table>
 
   <!-- EKSTRAKURIKULER -->
-  <div class="section-title">B. Kegiatan Ekstrakurikuler</div>
-  <table class="data-table">
-    <thead>
-      <tr>
-        <th style="width: 5%;">No</th>
-        <th style="width: 35%;">Kegiatan Ekstrakurikuler</th>
-        <th style="width: 15%;">Predikat</th>
-        <th style="width: 45%;">Keterangan</th>
-      </tr>
-    </thead>
-    <tbody>
-      {{if .Extracurricular}}
-        {{range $i, $e := .Extracurricular}}
+  <div class="keep-together">
+    <div class="section-title">B. Kegiatan Ekstrakurikuler</div>
+    <table class="data-table">
+      <thead>
         <tr>
-          <td class="text-center">{{add $i 1}}</td>
-          <td class="text-bold">{{$e.NamaEkskul}}</td>
-          <td class="text-center">{{$e.Predikat}}</td>
-          <td>{{$e.Keterangan}}</td>
+          <th style="width: 5%;">No</th>
+          <th style="width: 35%;">Kegiatan Ekstrakurikuler</th>
+          <th style="width: 15%;">Predikat</th>
+          <th style="width: 45%;">Keterangan</th>
         </tr>
+      </thead>
+      <tbody>
+        {{if .Extracurricular}}
+          {{range $i, $e := .Extracurricular}}
+          <tr>
+            <td class="text-center">{{add $i 1}}</td>
+            <td class="text-bold">{{$e.NamaEkskul}}</td>
+            <td class="text-center">{{$e.Predikat}}</td>
+            <td>{{$e.Keterangan}}</td>
+          </tr>
+          {{end}}
+        {{else}}
+          <tr>
+            <td class="text-center">1</td>
+            <td class="text-center">-</td>
+            <td class="text-center">-</td>
+            <td class="text-center">-</td>
+          </tr>
         {{end}}
-      {{else}}
-        <tr>
-          <td class="text-center">1</td>
-          <td class="text-center">-</td>
-          <td class="text-center">-</td>
-          <td class="text-center">-</td>
-        </tr>
-      {{end}}
-    </tbody>
-  </table>
+      </tbody>
+    </table>
+  </div>
 
   <!-- PRESENSI & CATATAN WALI KELAS -->
-  <table style="width: 100%; border-collapse: collapse; margin-bottom: 10px;">
-    <tr>
-      <!-- Kolom Ketidakhadiran -->
-      <td style="width: 40%; vertical-align: top; padding-right: 10px;">
-        <div class="section-title">C. Ketidakhadiran</div>
-        <table class="data-table">
-          <tr>
-            <td style="width: 65%;">Sakit</td>
-            <td style="width: 35%;" class="text-center text-bold">{{if .Attendance}}{{.Attendance.Sakit}} hari{{else}}0 hari{{end}}</td>
-          </tr>
-          <tr>
-            <td>Izin</td>
-            <td class="text-center text-bold">{{if .Attendance}}{{.Attendance.Izin}} hari{{else}}0 hari{{end}}</td>
-          </tr>
-          <tr>
-            <td>Tanpa Keterangan</td>
-            <td class="text-center text-bold">{{if .Attendance}}{{.Attendance.TanpaKeterangan}} hari{{else}}0 hari{{end}}</td>
-          </tr>
-        </table>
-      </td>
+  <div class="keep-together">
+    <table style="width: 100%; border-collapse: collapse; margin-bottom: 10px;">
+      <tr>
+        <!-- Kolom Ketidakhadiran -->
+        <td style="width: 40%; vertical-align: top; padding-right: 10px;">
+          <div class="section-title">C. Ketidakhadiran</div>
+          <table class="data-table">
+            <tr>
+              <td style="width: 65%;">Sakit</td>
+              <td style="width: 35%;" class="text-center text-bold">{{if .Attendance}}{{.Attendance.Sakit}} hari{{else}}0 hari{{end}}</td>
+            </tr>
+            <tr>
+              <td>Izin</td>
+              <td class="text-center text-bold">{{if .Attendance}}{{.Attendance.Izin}} hari{{else}}0 hari{{end}}</td>
+            </tr>
+            <tr>
+              <td>Tanpa Keterangan</td>
+              <td class="text-center text-bold">{{if .Attendance}}{{.Attendance.TanpaKeterangan}} hari{{else}}0 hari{{end}}</td>
+            </tr>
+          </table>
+        </td>
 
-      <!-- Kolom Catatan Wali Kelas -->
-      <td style="width: 60%; vertical-align: top;">
-        <div class="section-title">D. Catatan Wali Kelas</div>
-        <table class="data-table">
-          <tr>
-            <td style="min-height: 80px; font-style: italic; padding: 10px; font-size: 9.5pt; text-align: justify;">
-              {{if and .WaliNote .WaliNote.Catatan}}
-                "{{.WaliNote.Catatan}}"
-              {{else}}
-                "Tingkatkan kedisiplinan dan semangat belajar dalam mencapai kompetensi yang diharapkan."
-              {{end}}
-            </td>
-          </tr>
-        </table>
-      </td>
-    </tr>
-  </table>
+        <!-- Kolom Catatan Wali Kelas -->
+        <td style="width: 60%; vertical-align: top;">
+          <div class="section-title">D. Catatan Wali Kelas</div>
+          <table class="data-table">
+            <tr>
+              <td style="min-height: 80px; font-style: italic; padding: 10px; font-size: 9.5pt; text-align: justify;">
+                {{if and .WaliNote .WaliNote.Catatan}}
+                  "{{.WaliNote.Catatan}}"
+                {{else}}
+                  "Tingkatkan kedisiplinan dan semangat belajar dalam mencapai kompetensi yang diharapkan."
+                {{end}}
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </div>
 
   <!-- TANDA TANGAN -->
-  <table class="signatures">
-    <tr>
-      <td style="width: 45%; vertical-align: top;">
-        <div>Orang Tua/Wali</div>
-        <div class="sig-space"></div>
-        <div style="letter-spacing: 1px;">................................................</div>
-      </td>
-      <td style="width: 10%;"></td>
-      <td style="width: 45%; vertical-align: top;">
-        <div>{{.KotaSekolah}}, {{.TanggalCetak}}</div>
-        <div>Wali Kelas</div>
-        <div class="sig-space"></div>
-        <div class="sig-name">{{.WaliKelasNama}}</div>
-        <div>NIP. {{formatNip .WaliKelasNIP}}</div>
-      </td>
-    </tr>
-    <tr>
-      <td colspan="3" style="vertical-align: top; padding-top: 22px;">
-        <div>Mengetahui,</div>
-        <div>Kepala Sekolah</div>
-        <div class="sig-space"></div>
-        <div class="sig-name">{{.KepsekNama}}</div>
-        <div>NIP. {{formatNip .KepsekNIP}}</div>
-      </td>
-    </tr>
-  </table>
+  <div class="keep-together">
+    <table class="signatures">
+      <tr>
+        <td style="width: 45%; vertical-align: top;">
+          <div>Orang Tua/Wali</div>
+          <div class="sig-space"></div>
+          <div style="letter-spacing: 1px;">................................................</div>
+        </td>
+        <td style="width: 10%;"></td>
+        <td style="width: 45%; vertical-align: top;">
+          <div>{{.KotaSekolah}}, {{.TanggalCetak}}</div>
+          <div>Wali Kelas</div>
+          <div class="sig-space"></div>
+          <div class="sig-name">{{.WaliKelasNama}}</div>
+          <div>NIP. {{formatNip .WaliKelasNIP}}</div>
+        </td>
+      </tr>
+      <tr>
+        <td colspan="3" style="vertical-align: top; padding-top: 18px;">
+          <div>Mengetahui,</div>
+          <div>Kepala Sekolah</div>
+          <div class="sig-space"></div>
+          <div class="sig-name">{{.KepsekNama}}</div>
+          <div>NIP. {{formatNip .KepsekNIP}}</div>
+        </td>
+      </tr>
+    </table>
+  </div>
 
 </body>
 </html>`
@@ -1000,6 +1165,9 @@ func getCompiledReportTemplate() (*template.Template, error) {
 	tmpl, err := template.New("rapor").Funcs(template.FuncMap{
 		"add":     func(a, b int) int { return a + b },
 		"safeURL": func(u string) template.URL { return template.URL(sanitizeTemplateLogoURL(u)) },
+		"safeCSSFooter": func(studentName, kelas string) template.CSS {
+			return template.CSS(fmt.Sprintf(`"%s • %s"`, sanitizeCSSContent(studentName), sanitizeCSSContent(kelas)))
+		},
 		"cleanFase": func(f string) string {
 			return strings.TrimSpace(strings.TrimPrefix(f, "Fase"))
 		},
@@ -1074,6 +1242,17 @@ func getCompiledReportTemplate() (*template.Template, error) {
 
 // GenerateReportHTML builds the complete print-ready HTML for Kurikulum Merdeka Mid Semester
 func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, error) {
+	return s.GenerateReportHTMLWithOptions(data, "standard")
+}
+
+// GenerateReportHTMLWithOptions builds print-ready multi-page A4 HTML using the compiled XSS-safe template.
+func (s *ReportService) GenerateReportHTMLWithOptions(data *StudentReportData, density string) (string, error) {
+	if density != "compact" {
+		density = "standard"
+	}
+	if data != nil {
+		data.Density = density
+	}
 	tmpl, err := getCompiledReportTemplate()
 	if err != nil {
 		return "", err
@@ -1123,11 +1302,17 @@ func (s *ReportService) GeneratePDFWithPriority(ctx context.Context, htmlContent
 // StreamRombelZip streams a ZIP file containing PDFs of all students directly to an io.Writer (e.g. gin ResponseWriter)
 // Minimizes RAM usage from tens of megabytes to a few megabytes and eliminates N+1 database queries.
 func (s *ReportService) StreamRombelZip(db *gorm.DB, rombelID string, semesterID string, out io.Writer) (string, error) {
-	return s.StreamRombelZipWithContext(context.Background(), db, rombelID, semesterID, out)
+	return s.StreamRombelZipWithContextAndDensity(context.Background(), db, rombelID, semesterID, out, "standard")
 }
 
-// StreamRombelZipWithContext streams a ZIP file with context cancellation to abort early if client disconnects
 func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm.DB, rombelID string, semesterID string, out io.Writer) (string, error) {
+	return s.StreamRombelZipWithContextAndDensity(ctx, db, rombelID, semesterID, out, "standard")
+}
+
+func (s *ReportService) StreamRombelZipWithContextAndDensity(ctx context.Context, db *gorm.DB, rombelID string, semesterID string, out io.Writer, density string) (string, error) {
+	if density != "compact" {
+		density = "standard"
+	}
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("proses pembuatan zip dibatalkan sebelum dimulai: %w", err)
 	}
@@ -1212,11 +1397,39 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 		attendanceMap[a.StudentID] = a
 	}
 
-	var allEkskuls []models.Extracurricular
-	db.Where("rombel_id = ? AND semester_id = ?", rombelID, sem.ID).Find(&allEkskuls)
+	studentIDs := make([]string, 0, len(students))
+	for _, s := range students {
+		studentIDs = append(studentIDs, s.ID)
+	}
+
 	ekskulMap := make(map[string][]models.Extracurricular)
-	for _, e := range allEkskuls {
-		ekskulMap[e.StudentID] = append(ekskulMap[e.StudentID], e)
+	var allEkskulMembers []models.ExtracurricularMember
+	if len(studentIDs) > 0 {
+		db.Preload("Extracurricular").
+			Where("student_id IN ? AND semester_id = ?", studentIDs, sem.ID).
+			Find(&allEkskulMembers)
+	}
+	if len(allEkskulMembers) > 0 {
+		for _, em := range allEkskulMembers {
+			nama := "Ekstrakurikuler"
+			if em.Extracurricular != nil && em.Extracurricular.Nama != "" {
+				nama = em.Extracurricular.Nama
+			}
+			ekskulMap[em.StudentID] = append(ekskulMap[em.StudentID], models.Extracurricular{
+				ID:         em.ID,
+				StudentID:  em.StudentID,
+				SemesterID: em.SemesterID,
+				NamaEkskul: nama,
+				Predikat:   em.Predikat,
+				Keterangan: em.Keterangan,
+			})
+		}
+	} else {
+		var allEkskuls []models.Extracurricular
+		db.Where("rombel_id = ? AND semester_id = ?", rombelID, sem.ID).Find(&allEkskuls)
+		for _, e := range allEkskuls {
+			ekskulMap[e.StudentID] = append(ekskulMap[e.StudentID], e)
+		}
 	}
 
 	var allNotes []models.WaliKelasNote
@@ -1331,11 +1544,18 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 	bulanIndo := []string{"", "Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"}
 	tanggalCetak := fmt.Sprintf("%d %s %d", now.Day(), bulanIndo[now.Month()], now.Year())
 	if hasSchoolProfile {
-		if sem.JenisRapor == "mid" && schoolProfile.TanggalRaporPTS != "" {
-			tanggalCetak = schoolProfile.TanggalRaporPTS
-		} else if sem.JenisRapor == "akhir" && schoolProfile.TanggalRaporPAS != "" {
+		if sem.IsFinal() && schoolProfile.TanggalRaporPAS != "" {
 			tanggalCetak = schoolProfile.TanggalRaporPAS
+		} else if !sem.IsFinal() && schoolProfile.TanggalRaporPTS != "" {
+			tanggalCetak = schoolProfile.TanggalRaporPTS
 		}
+	}
+
+	jenisRaporLabel := "Laporan Hasil Penilaian Tengah Semester (PTS / STS)"
+	jenisRaporCode := "mid"
+	if sem.IsFinal() {
+		jenisRaporLabel = "Laporan Hasil Penilaian Akhir Semester (PAS / SAS)"
+		jenisRaporCode = "final"
 	}
 
 	// Serve decoded base64 logos once over an ephemeral 127.0.0.1 asset server instead of
@@ -1391,8 +1611,16 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 						GuruNama:    ds.GuruNama,
 					}
 					if g, exists := gradeMap[ds.Subject.ID]; exists {
-						item.NilaiAkhir = g.NilaiAkhir
-						item.DeskripsiCapaian = g.DeskripsiCapaian
+						if g.IsLocked || !g.IsComplete {
+							item.NilaiAkhir = 0
+							item.DeskripsiCapaian = g.DeskripsiCapaian
+							if item.DeskripsiCapaian == "" {
+								item.DeskripsiCapaian = "Penilaian belum lengkap (menunggu input dari seluruh guru pengampu)."
+							}
+						} else {
+							item.NilaiAkhir = g.NilaiAkhir
+							item.DeskripsiCapaian = g.DeskripsiCapaian
+						}
 					} else {
 						item.NilaiAkhir = 0
 						item.DeskripsiCapaian = "Belum dilakukan penilaian capaian pembelajaran."
@@ -1426,7 +1654,8 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 					LogoKanan:        renderLogoKanan,
 					TahunAjaran:      sem.TahunAjaran,
 					Semester:         semesterText,
-					JenisRapor:       "Laporan Hasil Penilaian Tengah Semester (PTS / STS)",
+					JenisRapor:       jenisRaporLabel,
+					JenisRaporCode:   jenisRaporCode,
 					Fase:             fase,
 					Kelas:            rombel.Name,
 					Student:          st,
@@ -1441,9 +1670,10 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 					Attendance:       &att,
 					Extracurricular:  ekskul,
 					WaliNote:         &waliNote,
+					Density:          density,
 				}
 
-				htmlContent, err := s.GenerateReportHTML(data)
+				htmlContent, err := s.GenerateReportHTMLWithOptions(data, density)
 				if err != nil {
 					select {
 					case resultsChan <- studentPDFResult{idx: i, err: fmt.Errorf("siswa %s: %w", st.Name, err)}:
@@ -1633,23 +1863,53 @@ func (s *ReportService) GetGradeProgress(db *gorm.DB, semesterID string) ([]Grad
 			continue
 		}
 
-		// Discover subjects in-memory from preloaded assignments, graded subjects, and master curriculum
+		// Discover subjects in-memory from preloaded assignments (joining team-teaching names), graded subjects, and master curriculum
 		seenSubjects := make(map[string]bool)
+		subjectTeachers := make(map[string][]string)
+		subjectTeacherIDs := make(map[string][]string)
+		subjectOrder := make([]string, 0)
 		discoveredSubjects := make([]DiscoveredSubject, 0)
 
 		for _, a := range assignmentsByRombel[r.ID] {
 			subj, ok := masterByID[a.SubjectID]
-			if ok && subj.ID != "" && !seenSubjects[subj.ID] {
-				seenSubjects[subj.ID] = true
-				gName := ""
-				if a.Guru != nil {
-					gName = a.Guru.Name
-				}
-				discoveredSubjects = append(discoveredSubjects, DiscoveredSubject{
-					Subject:  subj,
-					GuruNama: gName,
-				})
+			if !ok || subj.ID == "" {
+				continue
 			}
+			if !seenSubjects[subj.ID] {
+				seenSubjects[subj.ID] = true
+				subjectOrder = append(subjectOrder, subj.ID)
+			}
+			if a.GuruID != "" {
+				dupID := false
+				for _, existingID := range subjectTeacherIDs[subj.ID] {
+					if existingID == a.GuruID {
+						dupID = true
+						break
+					}
+				}
+				if !dupID {
+					subjectTeacherIDs[subj.ID] = append(subjectTeacherIDs[subj.ID], a.GuruID)
+				}
+			}
+			if a.Guru != nil && strings.TrimSpace(a.Guru.Name) != "" {
+				gName := strings.TrimSpace(a.Guru.Name)
+				dup := false
+				for _, existing := range subjectTeachers[subj.ID] {
+					if existing == gName {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					subjectTeachers[subj.ID] = append(subjectTeachers[subj.ID], gName)
+				}
+			}
+		}
+		for _, sID := range subjectOrder {
+			discoveredSubjects = append(discoveredSubjects, DiscoveredSubject{
+				Subject:  masterByID[sID],
+				GuruNama: strings.Join(subjectTeachers[sID], " / "),
+			})
 		}
 
 		for _, sID := range gradedSubjectsByRombel[r.ID] {
@@ -1688,19 +1948,152 @@ func (s *ReportService) GetGradeProgress(db *gorm.DB, semesterID string) ([]Grad
 				guruName = ds.GuruNama
 			}
 
+			guruIDs := subjectTeacherIDs[ds.Subject.ID]
+
 			progressList = append(progressList, GradeProgressItem{
 				RombelID:       r.ID,
 				RombelName:     r.Name,
 				SubjectID:      ds.Subject.ID,
 				SubjectName:    ds.Subject.Nama,
+				GuruIDs:        guruIDs,
 				GuruName:       guruName,
 				TotalStudents:  int(totalStudents),
 				GradedStudents: int(gradedStudents),
 				Percentage:     percentage,
 				IsComplete:     gradedStudents >= totalStudents && totalStudents > 0,
+				IsTeamTeaching: len(guruIDs) > 1,
 			})
 		}
 	}
 
 	return progressList, nil
+}
+
+// FilterGradeProgressForUser returns role-scoped slices without mutating the shared cached slice.
+func FilterGradeProgressForUser(
+	allProgress []GradeProgressItem,
+	userRole string,
+	userID string,
+	waliRombelIDs []string,
+) ScopedGradeProgress {
+	if userRole == string(models.RoleAdmin) {
+		copied := make([]GradeProgressItem, len(allProgress))
+		copy(copied, allProgress)
+		return ScopedGradeProgress{
+			Scope:        "admin",
+			Progress:     copied,
+			MyProgress:   []GradeProgressItem{},
+			WaliProgress: []GradeProgressItem{},
+		}
+	}
+
+	waliSet := make(map[string]bool, len(waliRombelIDs))
+	for _, rid := range waliRombelIDs {
+		if rid != "" {
+			waliSet[rid] = true
+		}
+	}
+	isWali := len(waliSet) > 0
+
+	myProgress := make([]GradeProgressItem, 0)
+	waliProgress := make([]GradeProgressItem, 0)
+	combined := make([]GradeProgressItem, 0)
+
+	for _, item := range allProgress {
+		isMine := false
+		if userID != "" {
+			for _, gid := range item.GuruIDs {
+				if gid == userID {
+					isMine = true
+					break
+				}
+			}
+		}
+		isInWaliRombel := isWali && waliSet[item.RombelID]
+
+		if isMine {
+			myProgress = append(myProgress, item)
+		}
+		if isInWaliRombel {
+			waliProgress = append(waliProgress, item)
+		}
+		if isMine || isInWaliRombel {
+			combined = append(combined, item)
+		}
+	}
+
+	scope := "guru"
+	if isWali {
+		scope = "wali_kelas"
+	}
+
+	return ScopedGradeProgress{
+		Scope:        scope,
+		Progress:     combined,
+		MyProgress:   myProgress,
+		WaliProgress: waliProgress,
+	}
+}
+
+// EnrichTeamTeachingPersonalProgress attaches the teacher's own submission counts on team-teaching subjects.
+func EnrichTeamTeachingPersonalProgress(
+	db *gorm.DB,
+	semesterID string,
+	guruID string,
+	items []GradeProgressItem,
+) []GradeProgressItem {
+	if db == nil || semesterID == "" || guruID == "" || len(items) == 0 {
+		return items
+	}
+
+	hasTeamTeaching := false
+	for _, item := range items {
+		if item.IsTeamTeaching {
+			hasTeamTeaching = true
+			break
+		}
+	}
+	if !hasTeamTeaching {
+		return items
+	}
+
+	type PersonalGradedTotal struct {
+		RombelID  string `gorm:"column:rombel_id"`
+		SubjectID string `gorm:"column:subject_id"`
+		Graded    int64  `gorm:"column:graded"`
+	}
+	var totals []PersonalGradedTotal
+	if err := db.Table("teacher_grades").
+		Select("teacher_grades.rombel_id, teacher_grades.subject_id, COUNT(*) as graded").
+		Joins("JOIN students ON students.id = teacher_grades.student_id AND students.is_active = ?", true).
+		Where("teacher_grades.semester_id = ? AND teacher_grades.guru_id = ? AND teacher_grades.nilai_akhir > 0", semesterID, guruID).
+		Group("teacher_grades.rombel_id, teacher_grades.subject_id").
+		Scan(&totals).Error; err != nil {
+		return items
+	}
+
+	personalMap := make(map[string]int, len(totals))
+	for _, pt := range totals {
+		personalMap[fmt.Sprintf("%s_%s", pt.RombelID, pt.SubjectID)] = int(pt.Graded)
+	}
+
+	enriched := make([]GradeProgressItem, len(items))
+	copy(enriched, items)
+	for i := range enriched {
+		if !enriched[i].IsTeamTeaching {
+			continue
+		}
+		graded := personalMap[fmt.Sprintf("%s_%s", enriched[i].RombelID, enriched[i].SubjectID)]
+		pct := float64(0)
+		if enriched[i].TotalStudents > 0 {
+			pct = float64(graded) / float64(enriched[i].TotalStudents) * 100
+			pct = float64(int(pct*10)) / 10
+		}
+		complete := graded >= enriched[i].TotalStudents && enriched[i].TotalStudents > 0
+		enriched[i].MyGradedStudents = &graded
+		enriched[i].MyPercentage = &pct
+		enriched[i].MyIsComplete = &complete
+	}
+
+	return enriched
 }

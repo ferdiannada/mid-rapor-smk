@@ -22,6 +22,7 @@ import { masterService } from '../services/master.service';
 import { isAbortError } from '../services/api';
 import { Subject, LearningObjective, SubjectGroupSummary } from '../types';
 import { M3Button, M3Card, M3Chip, M3TextField, M3Dialog } from '../components/m3';
+import { GreetingCard } from '../components/common/GreetingCard';
 
 export const SubjectList: React.FC = () => {
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -387,21 +388,11 @@ export const SubjectList: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* Header Banner - M3 Primary Tonal Container */}
-      <div className="rounded-[28px] bg-m3-primary-container text-m3-on-primary-container p-6 sm:p-8 border border-m3-primary/10 shadow-xs">
-        <div className="space-y-2.5 max-w-2xl">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-m3-surface text-m3-primary text-xs font-bold shadow-xs">
-            <BookOpen className="w-3.5 h-3.5" />
-            <span>Kurikulum Merdeka SMK</span>
-          </div>
-          <h1 className="text-xl sm:text-2xl md:text-3xl font-black tracking-tight">
-            Mata Pelajaran & Tujuan Pembelajaran (TP)
-          </h1>
-          <p className="text-xs sm:text-sm text-m3-on-primary-container/85 leading-relaxed">
-            Kelola daftar mata pelajaran (sinkron Dapodik maupun manual lokal) serta Tujuan Pembelajaran yang menjadi indikator capaian nilai rapor siswa.
-          </p>
-        </div>
-      </div>
+      <GreetingCard
+        badge="Kurikulum Merdeka SMK"
+        title="Mata Pelajaran & Tujuan Pembelajaran (TP)"
+        description="Kelola daftar mata pelajaran (sinkron Dapodik maupun manual lokal) serta Tujuan Pembelajaran yang menjadi indikator capaian nilai rapor siswa."
+      />
 
       {/* Status Banner */}
       {statusBanner && (

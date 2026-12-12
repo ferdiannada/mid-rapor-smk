@@ -4,8 +4,12 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 	"unicode"
 
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"rapor-smk-backend/models"
 )
 
@@ -264,4 +268,382 @@ func (s *GradeService) GenerateDeskripsiCapaian(
 	}
 
 	return fmt.Sprintf("%s, serta %s.", highPart, lowPart)
+}
+
+// ConsolidateTeamTeachingGrades reconciles multi-teacher evaluations using equal-weight averages.
+// Grades stay locked until every assigned teacher submits evaluations.
+func (s *GradeService) ConsolidateTeamTeachingGrades(db *gorm.DB, rombelID, subjectID, semesterID string) error {
+	var assignments []models.TeachingAssignment
+	if err := db.Preload("Guru", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name") }).
+		Where("rombel_id = ? AND subject_id = ? AND (semester_id = ? OR semester_id IS NULL OR semester_id = '')",
+			rombelID, subjectID, semesterID).Find(&assignments).Error; err != nil {
+		return err
+	}
+
+	totalAssigned := len(assignments)
+	assignedGuruIDs := make([]string, 0, totalAssigned)
+	guruNameMap := make(map[string]string, totalAssigned)
+
+	if totalAssigned == 0 {
+		var distinctGurus []string
+		db.Model(&models.TeacherGrade{}).
+			Where("rombel_id = ? AND subject_id = ? AND semester_id = ?", rombelID, subjectID, semesterID).
+			Distinct().Pluck("guru_id", &distinctGurus)
+		if len(distinctGurus) == 0 {
+			return nil
+		}
+		totalAssigned = len(distinctGurus)
+		for _, gID := range distinctGurus {
+			assignedGuruIDs = append(assignedGuruIDs, gID)
+			guruNameMap[gID] = "Pengampu / Admin"
+		}
+	} else {
+		for _, a := range assignments {
+			assignedGuruIDs = append(assignedGuruIDs, a.GuruID)
+			if a.Guru != nil && a.Guru.Name != "" {
+				guruNameMap[a.GuruID] = a.Guru.Name
+			} else {
+				guruNameMap[a.GuruID] = "Guru Pengampu"
+			}
+		}
+	}
+
+	var students []models.Student
+	if err := db.Where("rombel_id = ?", rombelID).Order("name ASC").Find(&students).Error; err != nil {
+		return err
+	}
+	if len(students) == 0 {
+		return nil
+	}
+
+	studentIDs := make([]string, len(students))
+	for i, st := range students {
+		studentIDs[i] = st.ID
+	}
+
+	var allTeacherGrades []models.TeacherGrade
+	if err := db.Preload("TeacherGradeDetails").
+		Where("rombel_id = ? AND subject_id = ? AND semester_id = ?", rombelID, subjectID, semesterID).
+		Find(&allTeacherGrades).Error; err != nil {
+		return err
+	}
+
+	studentTeacherGradesMap := make(map[string][]models.TeacherGrade, len(students))
+	submittedGuruIDs := make(map[string]bool)
+	for _, tg := range allTeacherGrades {
+		submittedGuruIDs[tg.GuruID] = true
+		studentTeacherGradesMap[tg.StudentID] = append(studentTeacherGradesMap[tg.StudentID], tg)
+	}
+
+	var pendingTeachers []string
+	for _, gID := range assignedGuruIDs {
+		if !submittedGuruIDs[gID] {
+			pendingTeachers = append(pendingTeachers, guruNameMap[gID])
+		}
+	}
+	isAllSubmitted := len(pendingTeachers) == 0
+
+	var allTPs []models.LearningObjective
+	db.Where("subject_id = ?", subjectID).Find(&allTPs)
+	tpMap := make(map[string]models.LearningObjective, len(allTPs))
+	for _, tp := range allTPs {
+		tpMap[tp.ID] = tp
+	}
+
+	// Lookup by student_id IN ? so transferred students retain stable grade IDs across rombel moves.
+	var existingGrades []models.Grade
+	db.Where("student_id IN ? AND subject_id = ? AND semester_id = ?", studentIDs, subjectID, semesterID).
+		Find(&existingGrades)
+	existingGradeMap := make(map[string]models.Grade, len(existingGrades))
+	for _, eg := range existingGrades {
+		existingGradeMap[eg.StudentID] = eg
+	}
+
+	now := time.Now()
+	gradesToSave := make([]models.Grade, 0, len(students))
+	detailsByStudent := make(map[string][]models.GradeDetail, len(students))
+
+	for _, st := range students {
+		gradeID := uuid.New().String()
+		if eg, exists := existingGradeMap[st.ID]; exists {
+			gradeID = eg.ID
+		}
+
+		tGrades := studentTeacherGradesMap[st.ID]
+		studentSubmittedCount := len(tGrades)
+
+		var finalScore float64
+		var deskripsi string
+		var isComplete bool
+		var isLocked bool
+		var combinedDetails []models.GradeDetail
+
+		if !isAllSubmitted || studentSubmittedCount < totalAssigned {
+			isComplete = false
+			isLocked = true
+			finalScore = 0
+			if len(pendingTeachers) > 0 {
+				deskripsi = fmt.Sprintf("Penilaian belum lengkap. Menunggu penginputan nilai dari guru: %s.", strings.Join(pendingTeachers, ", "))
+			} else {
+				deskripsi = "Penilaian belum lengkap. Menunggu kelengkapan penginputan dari seluruh guru pengampu."
+			}
+		} else {
+			var sumNA float64
+			type tpAcc struct {
+				sum   float64
+				count int
+			}
+			tpMapScores := make(map[string]*tpAcc)
+			for _, tg := range tGrades {
+				sumNA += tg.NilaiAkhir
+				for _, tgd := range tg.TeacherGradeDetails {
+					acc, ok := tpMapScores[tgd.LearningObjectiveID]
+					if !ok {
+						acc = &tpAcc{}
+						tpMapScores[tgd.LearningObjectiveID] = acc
+					}
+					acc.sum += tgd.Nilai
+					acc.count++
+				}
+			}
+
+			for tpID, acc := range tpMapScores {
+				avgScore := acc.sum / float64(acc.count)
+				combinedDetails = append(combinedDetails, models.GradeDetail{
+					LearningObjectiveID: tpID,
+					Nilai:               math.Round(avgScore*100) / 100,
+				})
+			}
+
+			finalScore = math.Round((sumNA/float64(totalAssigned))*100) / 100
+			deskripsi = s.GenerateDeskripsiCapaian(st.Name, combinedDetails, tpMap)
+			isComplete = true
+			isLocked = false
+		}
+
+		var inputBy *string
+		if len(tGrades) > 0 {
+			firstGuruID := tGrades[0].GuruID
+			inputBy = &firstGuruID
+		}
+
+		gradesToSave = append(gradesToSave, models.Grade{
+			ID:               gradeID,
+			StudentID:        st.ID,
+			SubjectID:        subjectID,
+			RombelID:         rombelID,
+			SemesterID:       semesterID,
+			NilaiAkhir:       finalScore,
+			DeskripsiCapaian: deskripsi,
+			IsLocked:         isLocked,
+			IsComplete:       isComplete,
+			InputBy:          inputBy,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		})
+		if isComplete && len(combinedDetails) > 0 {
+			detailsByStudent[st.ID] = combinedDetails
+		}
+	}
+
+	return persistConsolidatedGrades(db, studentIDs, subjectID, semesterID, gradesToSave, detailsByStudent, now)
+}
+
+// ForceConsolidateTeamTeachingGrades unlocks and consolidates grades by averaging available submissions.
+func (s *GradeService) ForceConsolidateTeamTeachingGrades(db *gorm.DB, rombelID, subjectID, semesterID string) error {
+	var students []models.Student
+	if err := db.Where("rombel_id = ?", rombelID).Order("name ASC").Find(&students).Error; err != nil {
+		return err
+	}
+	if len(students) == 0 {
+		return nil
+	}
+
+	studentIDs := make([]string, len(students))
+	for i, st := range students {
+		studentIDs[i] = st.ID
+	}
+
+	var allTeacherGrades []models.TeacherGrade
+	if err := db.Preload("TeacherGradeDetails").
+		Where("rombel_id = ? AND subject_id = ? AND semester_id = ?", rombelID, subjectID, semesterID).
+		Find(&allTeacherGrades).Error; err != nil {
+		return err
+	}
+
+	studentTeacherGradesMap := make(map[string][]models.TeacherGrade, len(students))
+	for _, tg := range allTeacherGrades {
+		studentTeacherGradesMap[tg.StudentID] = append(studentTeacherGradesMap[tg.StudentID], tg)
+	}
+
+	var allTPs []models.LearningObjective
+	db.Where("subject_id = ?", subjectID).Find(&allTPs)
+	tpMap := make(map[string]models.LearningObjective, len(allTPs))
+	for _, tp := range allTPs {
+		tpMap[tp.ID] = tp
+	}
+
+	var existingGrades []models.Grade
+	db.Where("student_id IN ? AND subject_id = ? AND semester_id = ?", studentIDs, subjectID, semesterID).
+		Find(&existingGrades)
+	existingGradeMap := make(map[string]models.Grade, len(existingGrades))
+	for _, eg := range existingGrades {
+		existingGradeMap[eg.StudentID] = eg
+	}
+
+	now := time.Now()
+	gradesToSave := make([]models.Grade, 0, len(students))
+	detailsByStudent := make(map[string][]models.GradeDetail, len(students))
+
+	for _, st := range students {
+		gradeID := uuid.New().String()
+		if eg, exists := existingGradeMap[st.ID]; exists {
+			gradeID = eg.ID
+		}
+
+		tGrades := studentTeacherGradesMap[st.ID]
+		submittedCount := len(tGrades)
+
+		var finalScore float64
+		var deskripsi string
+		var combinedDetails []models.GradeDetail
+
+		if submittedCount == 0 {
+			finalScore = 0
+			deskripsi = "Belum dilakukan penilaian capaian pembelajaran."
+		} else {
+			var sumNA float64
+			type tpAcc struct {
+				sum   float64
+				count int
+			}
+			tpMapScores := make(map[string]*tpAcc)
+			for _, tg := range tGrades {
+				sumNA += tg.NilaiAkhir
+				for _, tgd := range tg.TeacherGradeDetails {
+					acc, ok := tpMapScores[tgd.LearningObjectiveID]
+					if !ok {
+						acc = &tpAcc{}
+						tpMapScores[tgd.LearningObjectiveID] = acc
+					}
+					acc.sum += tgd.Nilai
+					acc.count++
+				}
+			}
+
+			for tpID, acc := range tpMapScores {
+				avgScore := acc.sum / float64(acc.count)
+				combinedDetails = append(combinedDetails, models.GradeDetail{
+					LearningObjectiveID: tpID,
+					Nilai:               math.Round(avgScore*100) / 100,
+				})
+			}
+
+			finalScore = math.Round((sumNA/float64(submittedCount))*100) / 100
+			deskripsi = s.GenerateDeskripsiCapaian(st.Name, combinedDetails, tpMap)
+		}
+
+		var inputBy *string
+		if len(tGrades) > 0 {
+			firstGuruID := tGrades[0].GuruID
+			inputBy = &firstGuruID
+		}
+
+		gradesToSave = append(gradesToSave, models.Grade{
+			ID:               gradeID,
+			StudentID:        st.ID,
+			SubjectID:        subjectID,
+			RombelID:         rombelID,
+			SemesterID:       semesterID,
+			NilaiAkhir:       finalScore,
+			DeskripsiCapaian: deskripsi,
+			IsLocked:         false,
+			IsComplete:       true,
+			InputBy:          inputBy,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		})
+		if len(combinedDetails) > 0 {
+			detailsByStudent[st.ID] = combinedDetails
+		}
+	}
+
+	return persistConsolidatedGrades(db, studentIDs, subjectID, semesterID, gradesToSave, detailsByStudent, now)
+}
+
+func persistConsolidatedGrades(
+	db *gorm.DB,
+	studentIDs []string,
+	subjectID string,
+	semesterID string,
+	gradesToSave []models.Grade,
+	detailsByStudent map[string][]models.GradeDetail,
+	now time.Time,
+) error {
+	if len(gradesToSave) > 0 {
+		err := db.Clauses(clause.OnConflict{
+			Columns: []clause.Column{
+				{Name: "student_id"},
+				{Name: "subject_id"},
+				{Name: "semester_id"},
+			},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"rombel_id", "nilai_akhir", "deskripsi_capaian", "is_locked", "is_complete", "input_by", "updated_at",
+			}),
+		}).CreateInBatches(gradesToSave, 100).Error
+		if err != nil {
+			return err
+		}
+	}
+
+	// Resolve persisted grade IDs after upsert so grade_details never reference a discarded UUID on conflict.
+	var persistedGrades []struct {
+		ID        string `gorm:"column:id"`
+		StudentID string `gorm:"column:student_id"`
+	}
+	if err := db.Model(&models.Grade{}).
+		Select("id, student_id").
+		Where("student_id IN ? AND subject_id = ? AND semester_id = ?", studentIDs, subjectID, semesterID).
+		Scan(&persistedGrades).Error; err != nil {
+		return err
+	}
+
+	persistedIDByStudent := make(map[string]string, len(persistedGrades))
+	gradeIDsToDeleteDetails := make([]string, 0, len(persistedGrades))
+	for _, pg := range persistedGrades {
+		persistedIDByStudent[pg.StudentID] = pg.ID
+		gradeIDsToDeleteDetails = append(gradeIDsToDeleteDetails, pg.ID)
+	}
+
+	if len(gradeIDsToDeleteDetails) > 0 {
+		if err := db.Where("grade_id IN ?", gradeIDsToDeleteDetails).Delete(&models.GradeDetail{}).Error; err != nil {
+			return err
+		}
+	}
+
+	var allDetailsToInsert []models.GradeDetail
+	for _, studentID := range studentIDs {
+		gradeID := persistedIDByStudent[studentID]
+		if gradeID == "" {
+			continue
+		}
+		for _, cd := range detailsByStudent[studentID] {
+			allDetailsToInsert = append(allDetailsToInsert, models.GradeDetail{
+				ID:                  uuid.New().String(),
+				GradeID:             gradeID,
+				LearningObjectiveID: cd.LearningObjectiveID,
+				Nilai:               cd.Nilai,
+				CreatedAt:           now,
+				UpdatedAt:           now,
+			})
+		}
+	}
+
+	if len(allDetailsToInsert) > 0 {
+		if err := db.CreateInBatches(allDetailsToInsert, 200).Error; err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

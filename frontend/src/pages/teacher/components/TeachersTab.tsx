@@ -28,6 +28,7 @@ interface TeachersTabProps {
   onResetPassword: (teacher: TeacherItem) => void;
   onDeactivateTeacher: (teacher: TeacherItem) => void;
   onAssignWali: (rombel?: Rombel, teacher?: TeacherItem) => void;
+  onRemoveWali: (rombel: Rombel, teacher: TeacherItem) => void;
   onViewAssignments: (teacherId: string) => void;
   getTeacherWaliRombels: (teacher: TeacherItem) => Rombel[];
 }
@@ -40,6 +41,7 @@ export const TeachersTab: React.FC<TeachersTabProps> = ({
   onResetPassword,
   onDeactivateTeacher,
   onAssignWali,
+  onRemoveWali,
   onViewAssignments,
   getTeacherWaliRombels,
 }) => {
@@ -318,23 +320,48 @@ export const TeachersTab: React.FC<TeachersTabProps> = ({
                           {hasWali ? (
                             <div className="flex flex-wrap gap-1.5 items-center">
                               {teacherWaliList.map((rombel) => (
-                                <button
+                                <div
                                   key={rombel.id}
-                                  type="button"
-                                  onClick={() => onAssignWali(rombel, teacher)}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100 transition-colors cursor-pointer"
-                                  title={`Wali Kelas ${rombel.name}. Klik untuk ubah rombel.`}
+                                  className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-lg text-xs font-bold bg-amber-50 text-amber-900 border border-amber-200"
                                 >
-                                  <UserCheck className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                                  <span>{rombel.name}</span>
-                                </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onAssignWali(rombel, teacher)}
+                                    className="inline-flex items-center gap-1.5 hover:text-amber-700 transition-colors cursor-pointer"
+                                    title={`Wali Kelas ${rombel.name}. Klik untuk ubah rombel/wali.`}
+                                  >
+                                    <UserCheck className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                                    <span>{rombel.name}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onRemoveWali(rombel, teacher);
+                                    }}
+                                    className="p-1 rounded-md text-amber-700 hover:text-rose-700 hover:bg-rose-100/80 transition-colors cursor-pointer"
+                                    title={`Batalkan penugasan ${teacher.name} sebagai wali kelas ${rombel.name}`}
+                                    aria-label={`Batalkan penugasan wali kelas ${rombel.name}`}
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               ))}
+                              <button
+                                type="button"
+                                onClick={() => onAssignWali(undefined, teacher)}
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 hover:text-m3-primary transition-colors cursor-pointer py-1 px-2 rounded-lg border border-dashed border-slate-300 hover:border-blue-400 hover:bg-blue-50/50 min-h-[28px]"
+                                title={`Tambah rombel perwalian untuk ${teacher.name}`}
+                              >
+                                <Plus className="w-3 h-3" />
+                                <span>Tambah</span>
+                              </button>
                             </div>
                           ) : (
                             <button
                               type="button"
                               onClick={() => onAssignWali(undefined, teacher)}
-                              className="inline-flex items-center gap-1 text-xs font-semibold text-slate-500 hover:text-m3-primary transition-colors cursor-pointer py-1 px-2.5 rounded-lg border border-dashed border-slate-200 hover:border-blue-300 hover:bg-blue-50/50"
+                              className="inline-flex items-center gap-1 text-xs font-semibold text-slate-500 hover:text-m3-primary transition-colors cursor-pointer py-1 px-2.5 rounded-lg border border-dashed border-slate-200 hover:border-blue-300 hover:bg-blue-50/50 min-h-[32px]"
                             >
                               <Plus className="w-3.5 h-3.5" />
                               <span>Tetapkan Wali</span>

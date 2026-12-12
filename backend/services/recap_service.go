@@ -24,6 +24,7 @@ type SubjectRecapItem struct {
 type StudentSubjectGrade struct {
 	NilaiAkhir       float64 `json:"nilai_akhir"`
 	DeskripsiCapaian string  `json:"deskripsi_capaian"`
+	IsLocked         bool    `json:"is_locked"`
 }
 
 // StudentRecapRow baris nilai per siswa beserta rata-rata dan peringkat
@@ -98,6 +99,7 @@ func (s *RecapService) CalculateRombelRecap(db *gorm.DB, rombelID string, sem *m
 		studentGradeMap[g.StudentID][g.SubjectID] = StudentSubjectGrade{
 			NilaiAkhir:       g.NilaiAkhir,
 			DeskripsiCapaian: g.DeskripsiCapaian,
+			IsLocked:         g.IsLocked,
 		}
 		if g.SubjectID != "" {
 			if _, seen := gradedSubjectSet[g.SubjectID]; !seen {

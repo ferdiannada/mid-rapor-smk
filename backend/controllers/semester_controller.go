@@ -165,10 +165,12 @@ func (ctrl *SemesterController) ActivateSemester(c *gin.Context) {
 	}
 
 	utils.InvalidateSemesterCaches()
+	sem.IsActive = true
 
 	c.JSON(http.StatusOK, gin.H{
-		"status":  "success",
-		"message": fmt.Sprintf("Semester %s (Semester %d) berhasil diaktifkan", sem.TahunAjaran, sem.Semester),
+		"status":   "success",
+		"message":  fmt.Sprintf("Periode %s Semester %d (%s) - %s berhasil diaktifkan", sem.TahunAjaran, sem.Semester, sem.SemesterLabel(), sem.EventLabel()),
+		"semester": sem,
 	})
 }
 

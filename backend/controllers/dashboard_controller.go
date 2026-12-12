@@ -60,14 +60,21 @@ func (ctrl *DashboardController) GetStats(c *gin.Context) {
 		return
 	}
 
-	// User-specific stats (lightweight rombel_id pluck + active student count)
+	// User-specific stats scoped to the active semester and non-ekskul classes
 	userID, exists := c.Get("user_id")
 	if exists {
 		userIDStr, _ := userID.(string)
+		assignQuery := db.Model(&models.TeachingAssignment{}).
+			Joins("JOIN rombels ON rombels.id = teaching_assignments.rombel_id AND rombels.is_ekskul = ?", false).
+			Where("teaching_assignments.guru_id = ?", userIDStr)
+		if stats.ActiveSemester != nil && stats.ActiveSemester.ID != "" {
+			assignQuery = assignQuery.Where(
+				"(teaching_assignments.semester_id = ? OR teaching_assignments.semester_id = '' OR teaching_assignments.semester_id IS NULL)",
+				stats.ActiveSemester.ID,
+			)
+		}
 		var assignedRombelIDs []string
-		if err := db.Model(&models.TeachingAssignment{}).
-			Where("guru_id = ?", userIDStr).
-			Pluck("rombel_id", &assignedRombelIDs).Error; err == nil {
+		if err := assignQuery.Pluck("teaching_assignments.rombel_id", &assignedRombelIDs).Error; err == nil {
 			stats.MyAssignments = int64(len(assignedRombelIDs))
 
 			rombelIDs := make([]string, 0, len(assignedRombelIDs))

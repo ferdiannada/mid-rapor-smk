@@ -2,6 +2,7 @@ import React from 'react';
 import { Clock, ArrowLeft } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { M3Button, M3Card } from '../components/m3';
+import { GreetingCard } from '../components/common/GreetingCard';
 
 interface PlaceholderProps {
   title: string;
@@ -12,11 +13,12 @@ interface PlaceholderProps {
 export const PlaceholderPage: React.FC<PlaceholderProps> = ({ title, subtitle, phase }) => {
   return (
     <div className="space-y-6">
-      {/* M3 Primary Tonal Header Banner */}
-      <div className="rounded-[28px] bg-m3-primary-container text-m3-on-primary-container p-6 sm:p-8 border border-m3-primary/10 shadow-xs">
-        <h1 className="text-2xl sm:text-3xl font-black tracking-tight">{title}</h1>
-        <p className="text-xs sm:text-sm text-m3-on-primary-container/85 mt-1.5 leading-relaxed">{subtitle}</p>
-      </div>
+      {/* Header Banner (Bold Blue Greeting Card with Google Educational Motif) */}
+      <GreetingCard
+        badge={`Fase Pengembangan: ${phase}`}
+        title={title}
+        description={subtitle}
+      />
 
       {/* M3 Elevated Empty State Card */}
       <M3Card variant="elevated" className="p-8 sm:p-12 text-center space-y-4 max-w-lg mx-auto">

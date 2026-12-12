@@ -67,6 +67,7 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 	adminMasterCtrl := controllers.NewAdminMasterController()
 	schoolCtrl := controllers.NewSchoolController()
 	pklCtrl := controllers.NewPklController()
+	ekskulCtrl := controllers.NewExtracurricularController()
 
 	v1 := router.Group("/api/v1")
 	{
@@ -115,6 +116,14 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 			protected.POST("/grades/batch", gradeCtrl.BatchSaveGrades)
 			protected.POST("/grades/generate-descriptions", gradeCtrl.GenerateAutoDescriptions)
 
+			// Ekstrakurikuler (Guru Pembina Ekskul & Wali Kelas Read-Only)
+			protected.GET("/ekskul/my", ekskulCtrl.GetMyEkskuls)
+			protected.GET("/ekskul/:id/members", ekskulCtrl.GetEkskulMembers)
+			protected.POST("/ekskul/:id/members", ekskulCtrl.AddMembers)
+			protected.DELETE("/ekskul/:id/members/:student_id", ekskulCtrl.RemoveMember)
+			protected.POST("/ekskul/:id/grades/batch", ekskulCtrl.BatchSaveGrades)
+			protected.GET("/extracurriculars/rombel/:rombel_id", middleware.RequireWaliKelasOrAdmin("rombel_id"), ekskulCtrl.GetRombelExtracurriculars)
+
 			// Wali Kelas & Rekap Nilai
 			protected.GET("/wali-kelas/:rombel_id/recap", middleware.RequireWaliKelasOrAdmin("rombel_id"), waliKelasCtrl.GetRecap)
 			protected.GET("/attendance/:rombel_id", middleware.RequireWaliKelasOnly("rombel_id"), waliKelasCtrl.GetAttendance)
@@ -129,6 +138,7 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 			protected.GET("/dashboard/grade-progress", reportCtrl.GetGradeProgress)
 
 			// Rapor Siswa & Cetak PDF / ZIP
+			protected.GET("/reports/:student_id/transcript", middleware.RequireStudentReportAccess("student_id"), reportCtrl.GetStudentTranscript)
 			protected.GET("/reports/:student_id/preview", middleware.RequireStudentReportAccess("student_id"), reportCtrl.GetStudentReportPreview)
 			protected.GET("/reports/:student_id/html", middleware.RequireStudentReportAccess("student_id"), reportCtrl.GetStudentReportHTML)
 			protected.GET("/reports/:student_id/pdf", middleware.RequireStudentReportAccess("student_id"), reportCtrl.GetStudentReportPDF)
@@ -214,6 +224,7 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 				// 3. Rombel & Wali Kelas
 				adminOnly.POST("/rombels", adminMasterCtrl.CreateRombel)
 				adminOnly.PUT("/rombels/:id/wali-kelas", adminMasterCtrl.SetWaliKelas)
+				adminOnly.DELETE("/rombels/:id/wali-kelas", adminMasterCtrl.RemoveWaliKelas)
 
 				// 4. Penugasan Mengajar
 				adminOnly.POST("/teaching-assignments", adminMasterCtrl.CreateTeachingAssignment)
@@ -240,6 +251,15 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 				adminOnly.GET("/k3-assignments", pklCtrl.GetK3Assignments)
 				adminOnly.POST("/k3-assignments", pklCtrl.CreateK3Assignment)
 				adminOnly.DELETE("/k3-assignments/:id", pklCtrl.DeleteK3Assignment)
+
+				// 9. Master Ekstrakurikuler & Penugasan Pembina
+				adminOnly.GET("/ekskul/masters", ekskulCtrl.ListMasters)
+				adminOnly.POST("/ekskul/masters", ekskulCtrl.CreateMaster)
+				adminOnly.PUT("/ekskul/masters/:id", ekskulCtrl.UpdateMaster)
+				adminOnly.DELETE("/ekskul/masters/:id", ekskulCtrl.DeleteMaster)
+
+				// 10. Konsolidasi Paksa Nilai Team Teaching
+				adminOnly.POST("/grades/force-consolidate", gradeCtrl.ForceConsolidateGrades)
 			}
 		}
 	}

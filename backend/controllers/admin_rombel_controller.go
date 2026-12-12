@@ -90,6 +90,43 @@ func (ctrl *AdminMasterController) SetWaliKelas(c *gin.Context) {
 	})
 }
 
+func (ctrl *AdminMasterController) RemoveWaliKelas(c *gin.Context) {
+	rombelID := c.Param("id")
+	db := config.DB.WithContext(c.Request.Context())
+	var rombel models.Rombel
+	if err := db.First(&rombel, "id = ?", rombelID).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Rombel tidak ditemukan"})
+		return
+	}
+
+	if rombel.WaliKelasID == "" {
+		c.JSON(http.StatusOK, gin.H{
+			"status":  "success",
+			"message": "Rombel ini belum memiliki penugasan wali kelas",
+			"rombel":  rombel,
+		})
+		return
+	}
+
+	if err := db.Model(&models.Rombel{}).Where("id = ?", rombelID).Updates(map[string]interface{}{
+		"wali_kelas_id":      nil,
+		"is_manual_override": true,
+		"updated_at":         time.Now(),
+	}).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal membatalkan penugasan Wali Kelas: " + err.Error()})
+		return
+	}
+
+	utils.InvalidateRombelCaches()
+
+	rombel.WaliKelasID = ""
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"message": "Penugasan wali kelas berhasil dibatalkan",
+		"rombel":  rombel,
+	})
+}
+
 type CreateRombelInput struct {
 	Name        string `json:"name" binding:"required"`
 	Tingkat     int    `json:"tingkat" binding:"required"` // 10, 11, 12

@@ -82,6 +82,10 @@ func (ctrl *GradeController) GetGradesByRombelAndSubject(c *gin.Context) {
 				assignedGuruID = uidStr
 			}
 		}
+	} else if userRole == string(models.RoleAdmin) {
+		if gID := c.Query("guru_id"); gID != "" {
+			assignedGuruID = gID
+		}
 	}
 
 	if assignedGuruID == "" {
@@ -131,7 +135,55 @@ func (ctrl *GradeController) GetGradesByRombelAndSubject(c *gin.Context) {
 		return
 	}
 
-	// 5. Get existing Grades by student_id IN ? so transferred students retain visibility of prior grades
+	// 5. Check Team Teaching assignments and status
+	var assignments []models.TeachingAssignment
+	db.Preload("Guru", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name") }).
+		Where("rombel_id = ? AND subject_id = ? AND (semester_id = ? OR semester_id IS NULL OR semester_id = '')",
+			rombelID, subjectID, sem.ID).Find(&assignments)
+
+	totalAssigned := len(assignments)
+	isTeamTeaching := totalAssigned > 1
+
+	var allSubmittedTeacherGrades []models.TeacherGrade
+	db.Select("guru_id").
+		Where("rombel_id = ? AND subject_id = ? AND semester_id = ?", rombelID, subjectID, sem.ID).
+		Distinct("guru_id").
+		Find(&allSubmittedTeacherGrades)
+
+	submittedGuruMap := make(map[string]bool, len(allSubmittedTeacherGrades))
+	for _, stg := range allSubmittedTeacherGrades {
+		submittedGuruMap[stg.GuruID] = true
+	}
+
+	type TeacherStatus struct {
+		GuruID        string `json:"guru_id"`
+		GuruName      string `json:"guru_name"`
+		HasSubmitted  bool   `json:"has_submitted"`
+		IsCurrentUser bool   `json:"is_current_user"`
+		JamPerMinggu  int    `json:"jam_per_minggu"`
+	}
+
+	teacherStatuses := make([]TeacherStatus, 0, len(assignments))
+	submittedCount := 0
+	for _, a := range assignments {
+		name := "Guru Pengampu"
+		if a.Guru != nil && a.Guru.Name != "" {
+			name = a.Guru.Name
+		}
+		hasSub := submittedGuruMap[a.GuruID]
+		if hasSub {
+			submittedCount++
+		}
+		teacherStatuses = append(teacherStatuses, TeacherStatus{
+			GuruID:        a.GuruID,
+			GuruName:      name,
+			HasSubmitted:  hasSub,
+			IsCurrentUser: a.GuruID == assignedGuruID,
+			JamPerMinggu:  a.JamPerMinggu,
+		})
+	}
+
+	// 6. Get existing Grades by student_id IN ? so transferred students retain visibility of prior grades
 	var grades []models.Grade
 	if len(students) > 0 {
 		studentIDs := make([]string, len(students))
@@ -143,9 +195,22 @@ func (ctrl *GradeController) GetGradesByRombelAndSubject(c *gin.Context) {
 			Find(&grades)
 	}
 
-	gradeMap := make(map[string]models.Grade)
+	gradeMap := make(map[string]models.Grade, len(grades))
 	for _, g := range grades {
 		gradeMap[g.StudentID] = g
+	}
+
+	// Load this teacher's personal sub-grades from teacher_grades
+	var myTeacherGrades []models.TeacherGrade
+	if assignedGuruID != "" {
+		db.Preload("TeacherGradeDetails").
+			Where("guru_id = ? AND rombel_id = ? AND subject_id = ? AND semester_id = ?",
+				assignedGuruID, rombelID, subjectID, sem.ID).Find(&myTeacherGrades)
+	}
+
+	teacherGradeMap := make(map[string]models.TeacherGrade, len(myTeacherGrades))
+	for _, tg := range myTeacherGrades {
+		teacherGradeMap[tg.StudentID] = tg
 	}
 
 	type TPScoreResponse struct {
@@ -175,22 +240,38 @@ func (ctrl *GradeController) GetGradesByRombelAndSubject(c *gin.Context) {
 			TPScores:    make([]TPScoreResponse, 0),
 		}
 
-		if g, exists := gradeMap[st.ID]; exists {
+		if tg, exists := teacherGradeMap[st.ID]; exists {
+			item.GradeID = tg.ID
+			item.NilaiAkhir = tg.NilaiAkhir
+			item.DeskripsiCapaian = tg.DeskripsiCapaian
+
+			detailMap := make(map[string]float64, len(tg.TeacherGradeDetails))
+			for _, d := range tg.TeacherGradeDetails {
+				detailMap[d.LearningObjectiveID] = d.Nilai
+			}
+
+			for _, tp := range tps {
+				item.TPScores = append(item.TPScores, TPScoreResponse{
+					LearningObjectiveID: tp.ID,
+					KodeTP:              tp.KodeTP,
+					Nilai:               detailMap[tp.ID],
+				})
+			}
+		} else if g, exists := gradeMap[st.ID]; exists && (!isTeamTeaching || (g.InputBy != nil && *g.InputBy == assignedGuruID)) {
 			item.GradeID = g.ID
 			item.NilaiAkhir = g.NilaiAkhir
 			item.DeskripsiCapaian = g.DeskripsiCapaian
 
-			detailMap := make(map[string]float64)
+			detailMap := make(map[string]float64, len(g.GradeDetails))
 			for _, d := range g.GradeDetails {
 				detailMap[d.LearningObjectiveID] = d.Nilai
 			}
 
 			for _, tp := range tps {
-				score := detailMap[tp.ID]
 				item.TPScores = append(item.TPScores, TPScoreResponse{
 					LearningObjectiveID: tp.ID,
 					KodeTP:              tp.KodeTP,
-					Nilai:               score,
+					Nilai:               detailMap[tp.ID],
 				})
 			}
 		} else {
@@ -213,6 +294,13 @@ func (ctrl *GradeController) GetGradesByRombelAndSubject(c *gin.Context) {
 		"subject":             subject,
 		"learning_objectives": tps,
 		"students":            result,
+		"team_teaching": gin.H{
+			"is_team_teaching":   isTeamTeaching,
+			"total_teachers":     totalAssigned,
+			"submitted_teachers": submittedCount,
+			"is_complete":        submittedCount >= totalAssigned,
+			"teachers":           teacherStatuses,
+		},
 	})
 }
 
@@ -232,6 +320,7 @@ type BatchSaveGradesInput struct {
 	RombelID   string              `json:"rombel_id" binding:"required"`
 	SubjectID  string              `json:"subject_id" binding:"required"`
 	SemesterID string              `json:"semester_id"`
+	GuruID     string              `json:"guru_id"`
 	Grades     []InputStudentGrade `json:"grades" binding:"required"`
 }
 
@@ -263,27 +352,35 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 		currentUserID = &uid
 	}
 
-	// Security: Penginputan nilai hanya boleh dilakukan oleh guru pengampu (bukan admin)
-	userRole, _ := c.Get("user_role")
-	if userRole == string(models.RoleAdmin) {
-		c.JSON(http.StatusForbidden, gin.H{
-			"status":  "error",
-			"message": "Akses ditolak: Penginputan nilai hanya dapat dilakukan oleh guru pengampu mata pelajaran",
-		})
-		return
-	}
-
 	if currentUserID == nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Sesi tidak valid"})
 		return
 	}
+
+	userRole, _ := c.Get("user_role")
+	var targetGuruID string
 	var assignment models.TeachingAssignment
-	if err := db.Where("guru_id = ? AND subject_id = ? AND rombel_id = ?", *currentUserID, input.SubjectID, input.RombelID).First(&assignment).Error; err != nil {
-		c.JSON(http.StatusForbidden, gin.H{
-			"status":  "error",
-			"message": "Akses ditolak: Anda tidak ditugaskan mengampu mata pelajaran ini di kelas yang dipilih",
-		})
-		return
+
+	if userRole == string(models.RoleAdmin) {
+		if input.GuruID != "" {
+			targetGuruID = input.GuruID
+		} else {
+			if err := db.Where("rombel_id = ? AND subject_id = ? AND (semester_id = ? OR semester_id IS NULL OR semester_id = '')",
+				input.RombelID, input.SubjectID, sem.ID).First(&assignment).Error; err == nil {
+				targetGuruID = assignment.GuruID
+			} else {
+				targetGuruID = *currentUserID
+			}
+		}
+	} else {
+		targetGuruID = *currentUserID
+		if err := db.Where("guru_id = ? AND subject_id = ? AND rombel_id = ?", targetGuruID, input.SubjectID, input.RombelID).First(&assignment).Error; err != nil {
+			c.JSON(http.StatusForbidden, gin.H{
+				"status":  "error",
+				"message": "Akses ditolak: Anda tidak ditugaskan mengampu mata pelajaran ini di kelas yang dipilih",
+			})
+			return
+		}
 	}
 
 	var currentRombel models.Rombel
@@ -291,7 +388,7 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 
 	// Load TPs for description generation scoped to this teacher and class level
 	var tps []models.LearningObjective
-	query := db.Where("subject_id = ? AND guru_id = ?", input.SubjectID, assignment.GuruID)
+	query := db.Where("subject_id = ? AND guru_id = ?", input.SubjectID, targetGuruID)
 	if currentRombel.Tingkat > 0 {
 		query = query.Where("(tingkat = ? OR tingkat = 0 OR tingkat IS NULL)", currentRombel.Tingkat).
 			Clauses(clause.OrderBy{Expression: clause.Expr{
@@ -398,30 +495,30 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 			return nil
 		}
 
-		// Lock existing grades by student_id IN ? (NOT rombel_id = ?) in deterministic StudentID order
-		// so transferred students' prior grade rows are found and updated without FK 23503 crashes.
-		var existingGrades []models.Grade
+		// Lock this teacher's existing sub-grades in deterministic StudentID order
+		var existingTeacherGrades []models.TeacherGrade
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("student_id IN ? AND subject_id = ? AND semester_id = ?", sortedStudentIDs, input.SubjectID, sem.ID).
+			Where("guru_id = ? AND student_id IN ? AND rombel_id = ? AND subject_id = ? AND semester_id = ?",
+				targetGuruID, sortedStudentIDs, input.RombelID, input.SubjectID, sem.ID).
 			Order("student_id ASC").
-			Find(&existingGrades).Error; err != nil {
-			return fmt.Errorf("gagal membaca data nilai yang ada: %w", err)
+			Find(&existingTeacherGrades).Error; err != nil {
+			return fmt.Errorf("gagal membaca data nilai guru yang ada: %w", err)
 		}
 
-		existingGradeMap := make(map[string]models.Grade, len(existingGrades))
-		for _, eg := range existingGrades {
-			existingGradeMap[eg.StudentID] = eg
+		existingTeacherGradeMap := make(map[string]models.TeacherGrade, len(existingTeacherGrades))
+		for _, etg := range existingTeacherGrades {
+			existingTeacherGradeMap[etg.StudentID] = etg
 		}
 
-		gradesToSave := make([]models.Grade, 0, len(sortedStudentIDs))
+		teacherGradesToSave := make([]models.TeacherGrade, 0, len(sortedStudentIDs))
 		detailsByStudent := make(map[string][]models.GradeDetail, len(sortedStudentIDs))
 		now := time.Now()
 
 		for _, studentID := range sortedStudentIDs {
 			sg := dedupByStudent[studentID]
-			gradeID := uuid.New().String()
-			if eg, exists := existingGradeMap[studentID]; exists {
-				gradeID = eg.ID
+			teacherGradeID := uuid.New().String()
+			if etg, exists := existingTeacherGradeMap[studentID]; exists {
+				teacherGradeID = etg.ID
 			}
 
 			// Convert and deduplicate TP scores (last-wins) and filter out non-existent TP IDs
@@ -451,7 +548,6 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 				}
 			}
 
-			// Auto-calculate final score if not provided
 			var finalScore float64
 			if sg.NilaiAkhir != nil && *sg.NilaiAkhir > 0 {
 				finalScore = *sg.NilaiAkhir
@@ -459,7 +555,6 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 				finalScore = ctrl.gradeService.CalculateNilaiAkhir(details)
 			}
 
-			// Auto-generate description if empty
 			deskripsi := sg.DeskripsiCapaian
 			if deskripsi == "" {
 				deskripsi = ctrl.gradeService.GenerateDeskripsiCapaian(
@@ -469,65 +564,69 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 				)
 			}
 
-			gradesToSave = append(gradesToSave, models.Grade{
-				ID:               gradeID,
+			teacherGradesToSave = append(teacherGradesToSave, models.TeacherGrade{
+				ID:               teacherGradeID,
+				GuruID:           targetGuruID,
 				StudentID:        studentID,
 				SubjectID:        input.SubjectID,
 				RombelID:         input.RombelID,
 				SemesterID:       sem.ID,
 				NilaiAkhir:       finalScore,
 				DeskripsiCapaian: deskripsi,
-				InputBy:          currentUserID,
+				IsSubmitted:      true,
 				CreatedAt:        now,
 				UpdatedAt:        now,
 			})
 			detailsByStudent[studentID] = details
 		}
 
-		// 1. Atomic Upsert Grades (includes rombel_id so transferred students move cleanly)
+		// Atomic upsert sub-evaluations per teacher to prevent collisions in team teaching
 		if err := tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{
+				{Name: "guru_id"},
 				{Name: "student_id"},
 				{Name: "subject_id"},
+				{Name: "rombel_id"},
 				{Name: "semester_id"},
 			},
 			DoUpdates: clause.AssignmentColumns([]string{
-				"rombel_id", "nilai_akhir", "deskripsi_capaian", "input_by", "updated_at",
+				"nilai_akhir", "deskripsi_capaian", "is_submitted", "updated_at",
 			}),
-		}).CreateInBatches(gradesToSave, 100).Error; err != nil {
-			return fmt.Errorf("gagal menyimpan batch nilai: %w", err)
+		}).CreateInBatches(teacherGradesToSave, 100).Error; err != nil {
+			return fmt.Errorf("gagal menyimpan batch nilai guru: %w", err)
 		}
 
-		// Resolve authoritative persisted grade IDs after upsert so grade_details never reference a discarded UUID
-		var persistedGrades []struct {
+		// Resolve persisted teacher_grade IDs after upsert so detail rows never reference a discarded UUID
+		var persistedTeacherGrades []struct {
 			ID        string `gorm:"column:id"`
 			StudentID string `gorm:"column:student_id"`
 		}
-		if err := tx.Model(&models.Grade{}).
+		if err := tx.Model(&models.TeacherGrade{}).
 			Select("id, student_id").
-			Where("student_id IN ? AND subject_id = ? AND semester_id = ?", sortedStudentIDs, input.SubjectID, sem.ID).
-			Scan(&persistedGrades).Error; err != nil {
-			return fmt.Errorf("gagal memverifikasi ID nilai tersimpan: %w", err)
+			Where("guru_id = ? AND student_id IN ? AND rombel_id = ? AND subject_id = ? AND semester_id = ?",
+				targetGuruID, sortedStudentIDs, input.RombelID, input.SubjectID, sem.ID).
+			Scan(&persistedTeacherGrades).Error; err != nil {
+			return fmt.Errorf("gagal memverifikasi ID nilai guru tersimpan: %w", err)
 		}
 
-		persistedIDByStudent := make(map[string]string, len(persistedGrades))
-		gradeIDsToDeleteDetails := make([]string, 0, len(persistedGrades))
-		for _, pg := range persistedGrades {
-			persistedIDByStudent[pg.StudentID] = pg.ID
-			gradeIDsToDeleteDetails = append(gradeIDsToDeleteDetails, pg.ID)
+		persistedIDByStudent := make(map[string]string, len(persistedTeacherGrades))
+		teacherGradeIDsToDeleteDetails := make([]string, 0, len(persistedTeacherGrades))
+		for _, ptg := range persistedTeacherGrades {
+			persistedIDByStudent[ptg.StudentID] = ptg.ID
+			teacherGradeIDsToDeleteDetails = append(teacherGradeIDsToDeleteDetails, ptg.ID)
 		}
 
-		allDetailsToInsert := make([]models.GradeDetail, 0, len(sortedStudentIDs)*len(tps))
+		allTeacherDetailsToInsert := make([]models.TeacherGradeDetail, 0, len(sortedStudentIDs)*len(tps))
 		for _, studentID := range sortedStudentIDs {
-			gradeID := persistedIDByStudent[studentID]
-			if gradeID == "" {
+			tgID := persistedIDByStudent[studentID]
+			if tgID == "" {
 				continue
 			}
 			for _, d := range detailsByStudent[studentID] {
 				if d.Nilai >= 0 {
-					allDetailsToInsert = append(allDetailsToInsert, models.GradeDetail{
+					allTeacherDetailsToInsert = append(allTeacherDetailsToInsert, models.TeacherGradeDetail{
 						ID:                  uuid.New().String(),
-						GradeID:             gradeID,
+						TeacherGradeID:      tgID,
 						LearningObjectiveID: d.LearningObjectiveID,
 						Nilai:               d.Nilai,
 						CreatedAt:           now,
@@ -537,21 +636,23 @@ func (ctrl *GradeController) BatchSaveGrades(c *gin.Context) {
 			}
 		}
 
-		// 2. Batch delete old grade details in 1 query
-		if len(gradeIDsToDeleteDetails) > 0 {
-			if err := tx.Where("grade_id IN ?", gradeIDsToDeleteDetails).Delete(&models.GradeDetail{}).Error; err != nil {
-				return fmt.Errorf("gagal membersihkan rincian nilai lama: %w", err)
+		if len(teacherGradeIDsToDeleteDetails) > 0 {
+			if err := tx.Where("teacher_grade_id IN ?", teacherGradeIDsToDeleteDetails).Delete(&models.TeacherGradeDetail{}).Error; err != nil {
+				return fmt.Errorf("gagal membersihkan rincian nilai lama guru: %w", err)
 			}
 		}
 
-		// 3. Batch insert new grade details
-		if len(allDetailsToInsert) > 0 {
-			if err := tx.CreateInBatches(allDetailsToInsert, 200).Error; err != nil {
-				return fmt.Errorf("gagal menyimpan batch rincian TP: %w", err)
+		if len(allTeacherDetailsToInsert) > 0 {
+			if err := tx.CreateInBatches(allTeacherDetailsToInsert, 200).Error; err != nil {
+				return fmt.Errorf("gagal menyimpan batch rincian TP guru: %w", err)
 			}
 		}
 
-		savedCount = len(gradesToSave)
+		if err := ctrl.gradeService.ConsolidateTeamTeachingGrades(tx, input.RombelID, input.SubjectID, sem.ID); err != nil {
+			return fmt.Errorf("gagal melakukan konsolidasi nilai: %w", err)
+		}
+
+		savedCount = len(teacherGradesToSave)
 		return nil
 	})
 	if err != nil {
@@ -633,6 +734,11 @@ func (ctrl *GradeController) GenerateAutoDescriptions(c *gin.Context) {
 		}
 	} else if input.GuruID != "" {
 		targetGuruID = input.GuruID
+	} else if input.RombelID != "" {
+		var assignment models.TeachingAssignment
+		if err := db.Where("rombel_id = ? AND subject_id = ?", input.RombelID, input.SubjectID).First(&assignment).Error; err == nil {
+			targetGuruID = assignment.GuruID
+		}
 	}
 
 	currentTingkat := input.Tingkat
@@ -719,5 +825,46 @@ func (ctrl *GradeController) GenerateAutoDescriptions(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
 		"results": results,
+	})
+}
+
+type ForceConsolidateInput struct {
+	RombelID   string `json:"rombel_id" binding:"required"`
+	SubjectID  string `json:"subject_id" binding:"required"`
+	SemesterID string `json:"semester_id"`
+}
+
+func (ctrl *GradeController) ForceConsolidateGrades(c *gin.Context) {
+	var input ForceConsolidateInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Payload tidak valid: " + err.Error()})
+		return
+	}
+
+	db := config.DB.WithContext(c.Request.Context())
+	sem, err := services.ResolveSemester(db, input.SemesterID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester aktif tidak ditemukan"})
+		return
+	}
+
+	err = db.Transaction(func(tx *gorm.DB) error {
+		lockKey := fmt.Sprintf("grades:%s:%s:%s", input.RombelID, input.SubjectID, sem.ID)
+		if err := utils.AcquireAdvisoryXactLock(tx, lockKey); err != nil {
+			return fmt.Errorf("gagal memperoleh kunci transaksi nilai: %w", err)
+		}
+		return ctrl.gradeService.ForceConsolidateTeamTeachingGrades(tx, input.RombelID, input.SubjectID, sem.ID)
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal konsolidasi paksa: " + err.Error()})
+		return
+	}
+
+	utils.InvalidateCacheKeys(utils.CacheKeyDashboardStats)
+	utils.InvalidateGradeCaches(sem.ID)
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":  "success",
+		"message": "Nilai rapor berhasil dikonsolidasi paksa dan kunci dibuka",
 	})
 }

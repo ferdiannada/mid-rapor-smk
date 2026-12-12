@@ -27,6 +27,7 @@ import { Link } from 'react-router-dom';
 import { masterService } from '../services/master.service';
 import { Subject, SubjectGroupSummary } from '../types';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
+import { GreetingCard, GreetingCardButton } from '../components/common/GreetingCard';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 export const SubjectGroups: React.FC = () => {
@@ -576,40 +577,28 @@ export const SubjectGroups: React.FC = () => {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto font-sans pb-16">
-      {/* Top Header */}
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 pb-4 border-b border-m3-outline-variant/30">
-        <div>
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-m3-surface-container text-m3-on-surface-variant text-xs font-semibold mb-2">
-            <span className="w-1.5 h-1.5 rounded-full bg-m3-primary"></span>
-            <span>Kurikulum Merdeka SMK</span>
-            <span>•</span>
-            <span>Struktur Rapor</span>
+      <GreetingCard
+        badge="Kurikulum Merdeka SMK • Struktur Hierarki Rapor"
+        title="Kelompok Mata Pelajaran & Urutan Rapor"
+        description="Atur kelompok mata pelajaran dan urutan hierarki untuk pembagian tabel pada cetakan rapor PTS/STS."
+        actions={
+          <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
+            <Link to="/settings/subjects">
+              <GreetingCardButton variant="secondary" icon={<Layers className="w-4 h-4" />}>
+                Mata Pelajaran & TP
+              </GreetingCardButton>
+            </Link>
+
+            <GreetingCardButton
+              variant="primary"
+              onClick={handleOpenCreateModal}
+              icon={<Plus className="w-4 h-4" />}
+            >
+              Tambah Kelompok
+            </GreetingCardButton>
           </div>
-          <h1 className="text-2xl sm:text-3xl font-black text-m3-on-surface tracking-tight">
-            Kelompok Mata Pelajaran & Urutan Rapor
-          </h1>
-          <p className="text-xs sm:text-sm text-m3-on-surface-variant mt-1.5 max-w-2xl leading-relaxed">
-            Atur kelompok mata pelajaran dan urutan hierarki untuk pembagian tabel pada cetakan rapor PTS/STS.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
-          <Link to="/settings/subjects">
-            <M3Button variant="outlined" size="sm" icon={<Layers className="w-4 h-4" />}>
-              Mata Pelajaran & TP
-            </M3Button>
-          </Link>
-
-          <M3Button
-            variant="filled"
-            size="sm"
-            onClick={handleOpenCreateModal}
-            icon={<Plus className="w-4 h-4" />}
-          >
-            Tambah Kelompok
-          </M3Button>
-        </div>
-      </div>
+        }
+      />
 
       {/* Status Notification */}
       {statusBanner && (

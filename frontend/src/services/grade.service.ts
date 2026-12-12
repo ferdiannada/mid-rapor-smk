@@ -15,10 +15,16 @@ export const gradeService = {
     rombelId: string,
     subjectId: string,
     semesterId?: string,
+    guruIdOrSignal?: string | AbortSignal,
     signal?: AbortSignal
   ): Promise<GradeSheetResponse> {
-    const query = semesterId ? `?semester_id=${semesterId}` : '';
-    return api.get<GradeSheetResponse>(`/grades/${rombelId}/${subjectId}${query}`, { signal });
+    const guruId = typeof guruIdOrSignal === 'string' ? guruIdOrSignal : undefined;
+    const effectiveSignal = typeof guruIdOrSignal === 'string' ? signal : guruIdOrSignal;
+    const params = new URLSearchParams();
+    if (semesterId) params.append('semester_id', semesterId);
+    if (guruId) params.append('guru_id', guruId);
+    const query = params.toString() ? `?${params.toString()}` : '';
+    return api.get<GradeSheetResponse>(`/grades/${rombelId}/${subjectId}${query}`, { signal: effectiveSignal });
   },
 
   async batchSaveGrades(payload: BatchSaveGradesPayload): Promise<{ message: string; saved_count: number }> {
@@ -32,7 +38,7 @@ export const gradeService = {
       nilai_akhir?: number;
       tp_scores: { learning_objective_id: string; nilai: number }[];
     }[],
-    options?: { rombel_id?: string; tingkat?: number }
+    options?: { rombel_id?: string; tingkat?: number; guru_id?: string }
   ): Promise<{
     results: {
       student_id: string;
@@ -44,6 +50,7 @@ export const gradeService = {
       subject_id: subjectId,
       rombel_id: options?.rombel_id,
       tingkat: options?.tingkat,
+      guru_id: options?.guru_id,
       students,
     });
   },

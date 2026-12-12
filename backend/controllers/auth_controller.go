@@ -91,14 +91,24 @@ func (ctrl *AuthController) Login(c *gin.Context) {
 	}
 
 	// Check if this user is a wali kelas, K3, or PKL pembimbing
-	rombelPerwalian := getActiveWaliRombel(db, user.ID)
+	allWaliRombels := getAllWaliRombels(db, user.ID)
+	var rombelPerwalian *models.Rombel
+	if len(allWaliRombels) > 0 {
+		rombelPerwalian = &allWaliRombels[0]
+	}
 	k3Assignments := utils.GetUserK3Assignments(db, user.ID)
-	isPklPembimbing := isActivePklPembimbing(db, user.ID)
+	activeSem, _ := services.ResolveSemester(db, "")
+	activeSemID := ""
+	if activeSem != nil {
+		activeSemID = activeSem.ID
+	}
+	isPklPembimbing := utils.IsUserPklPembimbing(db, user.ID, activeSemID)
 
 	c.JSON(http.StatusOK, gin.H{
-		"status":  "success",
-		"message": "Login berhasil",
-		"token":   token,
+		"status":          "success",
+		"message":         "Login berhasil",
+		"token":           token,
+		"active_semester": activeSem,
 		"user": gin.H{
 			"id":                  user.ID,
 			"name":                user.Name,
@@ -108,6 +118,7 @@ func (ctrl *AuthController) Login(c *gin.Context) {
 			"phone":               user.Phone,
 			"is_initial_password": user.IsInitialPassword,
 			"wali_kelas_rombel":   rombelPerwalian,
+			"wali_kelas_rombels":  allWaliRombels,
 			"k3_assignments":      k3Assignments,
 			"is_k3":               len(k3Assignments) > 0,
 			"is_pkl_pembimbing":   isPklPembimbing,
@@ -232,12 +243,22 @@ func (ctrl *AuthController) GetMe(c *gin.Context) {
 		}
 	}
 
-	rombelPerwalian := getActiveWaliRombel(db, user.ID)
+	allWaliRombels := getAllWaliRombels(db, user.ID)
+	var rombelPerwalian *models.Rombel
+	if len(allWaliRombels) > 0 {
+		rombelPerwalian = &allWaliRombels[0]
+	}
 	k3Assignments := utils.GetUserK3Assignments(db, user.ID)
-	isPklPembimbing := isActivePklPembimbing(db, user.ID)
+	activeSem, _ := services.ResolveSemester(db, "")
+	activeSemID := ""
+	if activeSem != nil {
+		activeSemID = activeSem.ID
+	}
+	isPklPembimbing := utils.IsUserPklPembimbing(db, user.ID, activeSemID)
 
 	c.JSON(http.StatusOK, gin.H{
-		"status": "success",
+		"status":          "success",
+		"active_semester": activeSem,
 		"user": gin.H{
 			"id":                  user.ID,
 			"name":                user.Name,
@@ -248,6 +269,7 @@ func (ctrl *AuthController) GetMe(c *gin.Context) {
 			"dapodik_id":          user.DapodikID,
 			"is_initial_password": user.IsInitialPassword,
 			"wali_kelas_rombel":   rombelPerwalian,
+			"wali_kelas_rombels":  allWaliRombels,
 			"k3_assignments":      k3Assignments,
 			"is_k3":               len(k3Assignments) > 0,
 			"is_pkl_pembimbing":   isPklPembimbing,
@@ -255,38 +277,20 @@ func (ctrl *AuthController) GetMe(c *gin.Context) {
 	})
 }
 
-func isActivePklPembimbing(db *gorm.DB, userID string) bool {
-	if db == nil || userID == "" {
-		return false
-	}
-	semID := ""
-	if activeSem, err := services.ResolveSemester(db, ""); err == nil && activeSem != nil {
-		semID = activeSem.ID
-	}
-	return utils.IsUserPklPembimbing(db, userID, semID)
-}
-
-// getActiveWaliRombel mencari rombel binaan untuk guru.
-// Jika seorang guru mengampu wali kelas lebih dari 1 kelas (>= 2),
-// hilangkan kelas yang siswanya 0 dan utamakan kelas yang memiliki siswa.
-func getActiveWaliRombel(db *gorm.DB, userID string) *models.Rombel {
+// getAllWaliRombels returns all homerooms assigned to the teacher, ordered by student count DESC then name ASC.
+func getAllWaliRombels(db *gorm.DB, userID string) []models.Rombel {
 	if db == nil {
 		db = config.DB
 	}
 	if db == nil {
-		return nil
+		return []models.Rombel{}
 	}
 
 	var rombels []models.Rombel
 	if err := db.Where("wali_kelas_id = ?", userID).Find(&rombels).Error; err != nil || len(rombels) == 0 {
-		return nil
+		return []models.Rombel{}
 	}
 
-	if len(rombels) == 1 {
-		return &rombels[0]
-	}
-
-	// Jika mengampu lebih dari 1 kelas (>= 2), hitung siswa dan prioritaskan rombel yang memiliki siswa > 0
 	type RCount struct {
 		RombelID string `gorm:"column:rombel_id"`
 		Count    int64  `gorm:"column:count"`
@@ -307,23 +311,30 @@ func getActiveWaliRombel(db *gorm.DB, userID string) *models.Rombel {
 		countMap[rc.RombelID] = rc.Count
 	}
 
-	var withStudents []models.Rombel
-	for _, rb := range rombels {
-		rb.StudentCount = countMap[rb.ID]
+	for i := range rombels {
+		rombels[i].StudentCount = countMap[rombels[i].ID]
+	}
+
+	sort.Slice(rombels, func(i, j int) bool {
+		if rombels[i].StudentCount != rombels[j].StudentCount {
+			return rombels[i].StudentCount > rombels[j].StudentCount
+		}
+		return rombels[i].Name < rombels[j].Name
+	})
+
+	return rombels
+}
+
+// getActiveWaliRombel returns the primary homeroom for backward compatibility.
+func getActiveWaliRombel(db *gorm.DB, userID string) *models.Rombel {
+	all := getAllWaliRombels(db, userID)
+	if len(all) == 0 {
+		return nil
+	}
+	for _, rb := range all {
 		if rb.StudentCount > 0 {
-			withStudents = append(withStudents, rb)
+			return &rb
 		}
 	}
-
-	if len(withStudents) > 0 {
-		sort.Slice(withStudents, func(i, j int) bool {
-			if withStudents[i].StudentCount != withStudents[j].StudentCount {
-				return withStudents[i].StudentCount > withStudents[j].StudentCount
-			}
-			return withStudents[i].Name < withStudents[j].Name
-		})
-		return &withStudents[0]
-	}
-
-	return &rombels[0]
+	return &all[0]
 }

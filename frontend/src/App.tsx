@@ -60,6 +60,9 @@ const TeacherManagement = lazyRetry(() =>
 const StudentList = lazyRetry(() =>
   import('./pages/StudentList').then((m) => ({ default: m.StudentList }))
 );
+const StudentTranscript = lazyRetry(() =>
+  import('./pages/StudentTranscript').then((m) => ({ default: m.StudentTranscript }))
+);
 const SubjectList = lazyRetry(() =>
   import('./pages/SubjectList').then((m) => ({ default: m.SubjectList }))
 );
@@ -77,6 +80,9 @@ const GradeRecap = lazyRetry(() =>
 );
 const Attendance = lazyRetry(() =>
   import('./pages/Attendance').then((m) => ({ default: m.Attendance }))
+);
+const ExtracurricularManagement = lazyRetry(() =>
+  import('./pages/ExtracurricularManagement').then((m) => ({ default: m.ExtracurricularManagement }))
 );
 const Reports = lazyRetry(() => import('./pages/Reports').then((m) => ({ default: m.Reports })));
 const PklManagement = lazyRetry(() =>
@@ -97,9 +103,13 @@ const ProtectedLayout: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
 
-  // Close mobile drawer on route navigation
+  // Close mobile drawer and reset scroll on route navigation
   useEffect(() => {
     setIsMobileMenuOpen(false);
+    if (mainRef.current) {
+      mainRef.current.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    }
+    setIsScrolled(false);
   }, [location.pathname]);
 
   useEffect(() => {
@@ -155,9 +165,9 @@ const ProtectedLayout: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
         <main
           ref={mainRef}
-          className="flex-1 overflow-y-auto pt-4 sm:pt-6 pb-24 md:pb-12 px-3 sm:px-6 lg:px-8"
+          className="flex-1 overflow-y-auto overflow-x-hidden min-w-0 relative"
         >
-          <div className="max-w-[1600px] mx-auto w-full animate-m3-enter">
+          <div className="max-w-[1600px] mx-auto w-full px-3 sm:px-6 lg:px-8 pt-20 sm:pt-24 pb-24 md:pb-12 animate-m3-enter">
             <Suspense fallback={<PageLoadingFallback />}>{children}</Suspense>
           </div>
         </main>
@@ -196,7 +206,11 @@ const GuruRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 // Wali Kelas Route Guard (Attendance and Class Notes are exclusive to Wali Kelas)
 const WaliKelasRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user } = useAuth();
-  if (!user?.wali_kelas_rombel) {
+  const hasWaliAccess = Boolean(
+    user?.wali_kelas_rombel ||
+      (user?.wali_kelas_rombels && user.wali_kelas_rombels.length > 0)
+  );
+  if (!hasWaliAccess) {
     return <Navigate to="/" replace />;
   }
   return <>{children}</>;
@@ -254,6 +268,14 @@ export const App: React.FC = () => {
                   element={
                     <ProtectedLayout>
                       <StudentList />
+                    </ProtectedLayout>
+                  }
+                />
+                <Route
+                  path="/students/:studentId/history"
+                  element={
+                    <ProtectedLayout>
+                      <StudentTranscript />
                     </ProtectedLayout>
                   }
                 />
@@ -335,9 +357,7 @@ export const App: React.FC = () => {
                   path="/grades/input"
                   element={
                     <ProtectedLayout>
-                      <GuruRoute>
-                        <GradeInput />
-                      </GuruRoute>
+                      <GradeInput />
                     </ProtectedLayout>
                   }
                 />
@@ -356,6 +376,14 @@ export const App: React.FC = () => {
                       <WaliKelasRoute>
                         <Attendance />
                       </WaliKelasRoute>
+                    </ProtectedLayout>
+                  }
+                />
+                <Route
+                  path="/extracurriculars"
+                  element={
+                    <ProtectedLayout>
+                      <ExtracurricularManagement />
                     </ProtectedLayout>
                   }
                 />

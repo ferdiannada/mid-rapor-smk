@@ -3,9 +3,8 @@ import {
   CalendarCheck,
   MessageSquare,
   Trophy,
+  Award,
   Save,
-  Plus,
-  Trash2,
   Search,
   CheckCircle2,
   AlertCircle,
@@ -18,6 +17,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
 import { gradeService } from '../services/grade.service';
+import { ekskulService } from '../services/ekskul.service';
 import { isAbortError, isRetryableOfflineError } from '../services/api';
 import { useOfflineSync } from '../hooks/useOfflineSync';
 import {
@@ -32,14 +32,30 @@ import {
 } from '../services/offline';
 import {
   Rombel,
+  Semester,
   Student,
   AttendanceItem,
-  ExtracurricularItem,
+  RombelExtracurricularViewItem,
   WaliNoteItem,
 } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
-import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
+import { M3Card, M3TextField } from '../components/m3';
+import { GreetingCard, GreetingCardButton } from '../components/common/GreetingCard';
+import { ActiveSemesterBanner } from '../components/common/ActiveSemesterBanner';
+import { getSemesterEventMeta } from '../utils/semester';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+
+const buildAttendanceDraftKey = (semesterId: string | undefined, rombelId: string) =>
+  `attendance:${semesterId || 'active'}:${rombelId}:all`;
+
+const buildNotesDraftKey = (semesterId: string | undefined, rombelId: string) =>
+  `notes:${semesterId || 'active'}:${rombelId}:all`;
+
+const buildAttendanceCacheKey = (semesterId: string | undefined, rombelId: string) =>
+  `attendance:${semesterId || 'active'}:${rombelId}`;
+
+const buildNotesCacheKey = (semesterId: string | undefined, rombelId: string) =>
+  `notes:${semesterId || 'active'}:${rombelId}`;
 
 interface AttendanceStudentRowProps {
   student: AttendanceItem;
@@ -163,7 +179,7 @@ const WaliNoteStudentRow: React.FC<WaliNoteStudentRowProps> = React.memo(
           rows={2}
           value={st.catatan}
           onChange={(e) => onNoteChange(st.student_id, e.target.value)}
-          placeholder="Tuliskan catatan perkembangan belajar siswa selama tengah semester..."
+          placeholder="Tuliskan catatan perkembangan belajar siswa pada periode ini..."
           className="w-full px-3.5 py-2 text-xs leading-relaxed rounded-xl border border-m3-outline bg-m3-surface focus:outline-none focus:border-m3-primary focus:ring-1 focus:ring-m3-primary text-m3-on-surface"
         />
 
@@ -216,8 +232,21 @@ const WaliNoteStudentRow: React.FC<WaliNoteStudentRowProps> = React.memo(
 WaliNoteStudentRow.displayName = 'WaliNoteStudentRow';
 
 export const Attendance: React.FC = () => {
-  const { user } = useAuth();
-  const isWaliKelas = !!user?.wali_kelas_rombel;
+  const { user, activeSemester, syncActiveSemester } = useAuth();
+  const [tabSemester, setTabSemester] = useState<Semester | null>(null);
+  const currentSemester = tabSemester || activeSemester;
+  const semesterScope = currentSemester?.id || 'active';
+  const isWaliKelas = Boolean(
+    user?.wali_kelas_rombel ||
+    (user?.wali_kelas_rombels && user.wali_kelas_rombels.length > 0)
+  );
+
+  const myWaliRombelIds = useMemo(() => {
+    if (user?.wali_kelas_rombels && user.wali_kelas_rombels.length > 0) {
+      return user.wali_kelas_rombels.map((r) => r.id);
+    }
+    return user?.wali_kelas_rombel?.id ? [user.wali_kelas_rombel.id] : [];
+  }, [user]);
 
   // Offline sync hook
   const { isOnline, unsyncedCount, isSyncing, triggerSync } = useOfflineSync();
@@ -228,6 +257,14 @@ export const Attendance: React.FC = () => {
   // Rombel selection
   const [rombels, setRombels] = useState<Rombel[]>([]);
   const [selectedRombelId, setSelectedRombelId] = useState<string>('');
+
+  const availableRombels = useMemo(() => {
+    if (user?.role === 'admin') return rombels;
+    if (myWaliRombelIds.length > 0) {
+      return rombels.filter((r) => myWaliRombelIds.includes(r.id));
+    }
+    return rombels;
+  }, [rombels, myWaliRombelIds, user?.role]);
 
   // Status & Alerts
   const [loading, setLoading] = useState<boolean>(false);
@@ -292,16 +329,8 @@ export const Attendance: React.FC = () => {
     };
   }, [cancelPendingAttendanceAutosave, cancelPendingNotesAutosave]);
 
-  // Tab 3: Extracurricular state
-  const [extracurriculars, setExtracurriculars] = useState<ExtracurricularItem[]>([]);
-  const [showAddEkskulModal, setShowAddEkskulModal] = useState<boolean>(false);
-  const [ekskulToDelete, setEkskulToDelete] = useState<ExtracurricularItem | null>(null);
-  const [newEkskul, setNewEkskul] = useState({
-    student_id: '',
-    nama_ekskul: '',
-    predikat: 'Sangat Baik',
-    keterangan: '',
-  });
+  // Tab 3: Extracurricular state (read-only view for wali kelas)
+  const [rombelEkskuls, setRombelEkskuls] = useState<RombelExtracurricularViewItem[]>([]);
 
   // Debounced auto-save presensi ke IndexedDB (500ms)
   useEffect(() => {
@@ -323,7 +352,7 @@ export const Attendance: React.FC = () => {
         return;
       }
 
-      const draftKey = `attendance:${rombelId}:all`;
+      const draftKey = buildAttendanceDraftKey(semesterScope, rombelId);
       const savedAt = Date.now();
       await saveDraft(
         draftKey,
@@ -349,7 +378,7 @@ export const Attendance: React.FC = () => {
     }, 500);
 
     return cancelPendingAttendanceAutosave;
-  }, [attendances, selectedRombelId, user?.id, cancelPendingAttendanceAutosave]);
+  }, [attendances, semesterScope, selectedRombelId, user?.id, cancelPendingAttendanceAutosave]);
 
   // Debounced auto-save catatan wali ke IndexedDB (500ms)
   useEffect(() => {
@@ -371,7 +400,7 @@ export const Attendance: React.FC = () => {
         return;
       }
 
-      const draftKey = `notes:${rombelId}:all`;
+      const draftKey = buildNotesDraftKey(semesterScope, rombelId);
       const savedAt = Date.now();
       await saveDraft(
         draftKey,
@@ -397,7 +426,7 @@ export const Attendance: React.FC = () => {
     }, 500);
 
     return cancelPendingNotesAutosave;
-  }, [notes, selectedRombelId, user?.id, cancelPendingNotesAutosave]);
+  }, [notes, semesterScope, selectedRombelId, user?.id, cancelPendingNotesAutosave]);
 
   // Fetch rombels on mount with offline cache fallback
   useEffect(() => {
@@ -425,8 +454,8 @@ export const Attendance: React.FC = () => {
         if (controller.signal.aborted) return;
         setRombels(list);
 
-        if (isWaliKelas && user?.wali_kelas_rombel?.id) {
-          setSelectedRombelId(user.wali_kelas_rombel.id);
+        if (myWaliRombelIds.length > 0) {
+          setSelectedRombelId((prev) => (prev && myWaliRombelIds.includes(prev) ? prev : myWaliRombelIds[0]));
         } else if (list.length > 0) {
           setSelectedRombelId((prev) => (prev && list.some((r) => r.id === prev) ? prev : list[0].id));
         }
@@ -443,7 +472,7 @@ export const Attendance: React.FC = () => {
 
     fetchRombels();
     return () => controller.abort();
-  }, [isWaliKelas, user?.id, user?.wali_kelas_rombel?.id]);
+  }, [myWaliRombelIds]);
 
   // Fetch data depending on active tab & selected rombel with offline draft detection
   const fetchTabData = useCallback(async () => {
@@ -455,27 +484,33 @@ export const Attendance: React.FC = () => {
     const fetchId = ++activeTabFetchIdRef.current;
 
     const isStale = () => controller.signal.aborted || activeTabFetchIdRef.current !== fetchId;
+    const fallbackSemScope = activeSemester?.id || 'active';
 
     try {
       setLoading(true);
       setError(null);
 
       if (activeTab === 'attendance') {
-        const draftKey = `attendance:${selectedRombelId}:all`;
         cancelPendingAttendanceAutosave();
         isEditingAttendanceRef.current = false;
-        const localDraft = await getDraft<{
-          attendances: AttendanceItem[];
-          savedAt: number;
-        }>(draftKey);
-        if (isStale()) return;
 
         try {
           const res = await gradeService.getAttendance(selectedRombelId, undefined, controller.signal);
           if (isStale()) return;
+          const resolvedSemScope = res.semester?.id || fallbackSemScope;
+          if (res.semester?.id) {
+            setTabSemester(res.semester);
+            syncActiveSemester(res.semester);
+          }
           const attList = res.attendances || [];
           setAttendances(attList);
-          void saveMasterCache(`attendance:${selectedRombelId}`, attList);
+          void saveMasterCache(buildAttendanceCacheKey(resolvedSemScope, selectedRombelId), attList);
+
+          const localDraft = await getDraft<{
+            attendances: AttendanceItem[];
+            savedAt: number;
+          }>(buildAttendanceDraftKey(resolvedSemScope, selectedRombelId));
+          if (isStale()) return;
 
           if (localDraft && localDraft.attendances && localDraft.attendances.length > 0) {
             setAttendanceDraftFound(localDraft);
@@ -486,18 +521,26 @@ export const Attendance: React.FC = () => {
         } catch (fetchErr: any) {
           if (isAbortError(fetchErr) || isStale()) return;
 
-          if (localDraft && localDraft.attendances && localDraft.attendances.length > 0) {
-            setAttendances(localDraft.attendances);
+          const offlineDraft = await getDraft<{
+            attendances: AttendanceItem[];
+            savedAt: number;
+          }>(buildAttendanceDraftKey(fallbackSemScope, selectedRombelId));
+          if (isStale()) return;
+
+          if (offlineDraft && offlineDraft.attendances && offlineDraft.attendances.length > 0) {
+            setAttendances(offlineDraft.attendances);
             setHasUnsavedAttendanceDraft(true);
-            setLastAttendanceDraftSavedAt(new Date(localDraft.savedAt));
+            setLastAttendanceDraftSavedAt(new Date(offlineDraft.savedAt));
             setAttendanceDraftFound(null);
             setSuccessMessage(
-              `Mode Offline: Menampilkan draf presensi lokal komputer Anda (tersimpan ${new Date(localDraft.savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}).`
+              `Mode Offline: Menampilkan draf presensi lokal komputer Anda (tersimpan ${new Date(offlineDraft.savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}).`
             );
             return;
           }
 
-          const cachedAtt = await getMasterCache<AttendanceItem[]>(`attendance:${selectedRombelId}`);
+          const cachedAtt = await getMasterCache<AttendanceItem[]>(
+            buildAttendanceCacheKey(fallbackSemScope, selectedRombelId)
+          );
           if (isStale()) return;
           if (cachedAtt && cachedAtt.length > 0) {
             setAttendances(cachedAtt);
@@ -527,21 +570,26 @@ export const Attendance: React.FC = () => {
           throw fetchErr;
         }
       } else if (activeTab === 'notes') {
-        const draftKey = `notes:${selectedRombelId}:all`;
         cancelPendingNotesAutosave();
         isEditingNotesRef.current = false;
-        const localDraft = await getDraft<{
-          notes: WaliNoteItem[];
-          savedAt: number;
-        }>(draftKey);
-        if (isStale()) return;
 
         try {
           const res = await gradeService.getWaliNotes(selectedRombelId, undefined, controller.signal);
           if (isStale()) return;
+          const resolvedSemScope = res.semester?.id || fallbackSemScope;
+          if (res.semester?.id) {
+            setTabSemester(res.semester);
+            syncActiveSemester(res.semester);
+          }
           const notesList = res.notes || [];
           setNotes(notesList);
-          void saveMasterCache(`notes:${selectedRombelId}`, notesList);
+          void saveMasterCache(buildNotesCacheKey(resolvedSemScope, selectedRombelId), notesList);
+
+          const localDraft = await getDraft<{
+            notes: WaliNoteItem[];
+            savedAt: number;
+          }>(buildNotesDraftKey(resolvedSemScope, selectedRombelId));
+          if (isStale()) return;
 
           if (localDraft && localDraft.notes && localDraft.notes.length > 0) {
             setNotesDraftFound(localDraft);
@@ -552,18 +600,26 @@ export const Attendance: React.FC = () => {
         } catch (fetchErr: any) {
           if (isAbortError(fetchErr) || isStale()) return;
 
-          if (localDraft && localDraft.notes && localDraft.notes.length > 0) {
-            setNotes(localDraft.notes);
+          const offlineDraft = await getDraft<{
+            notes: WaliNoteItem[];
+            savedAt: number;
+          }>(buildNotesDraftKey(fallbackSemScope, selectedRombelId));
+          if (isStale()) return;
+
+          if (offlineDraft && offlineDraft.notes && offlineDraft.notes.length > 0) {
+            setNotes(offlineDraft.notes);
             setHasUnsavedNotesDraft(true);
-            setLastNotesDraftSavedAt(new Date(localDraft.savedAt));
+            setLastNotesDraftSavedAt(new Date(offlineDraft.savedAt));
             setNotesDraftFound(null);
             setSuccessMessage(
-              `Mode Offline: Menampilkan draf catatan wali kelas lokal komputer Anda (tersimpan ${new Date(localDraft.savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}).`
+              `Mode Offline: Menampilkan draf catatan wali kelas lokal komputer Anda (tersimpan ${new Date(offlineDraft.savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}).`
             );
             return;
           }
 
-          const cachedNotes = await getMasterCache<WaliNoteItem[]>(`notes:${selectedRombelId}`);
+          const cachedNotes = await getMasterCache<WaliNoteItem[]>(
+            buildNotesCacheKey(fallbackSemScope, selectedRombelId)
+          );
           if (isStale()) return;
           if (cachedNotes && cachedNotes.length > 0) {
             setNotes(cachedNotes);
@@ -590,9 +646,13 @@ export const Attendance: React.FC = () => {
           throw fetchErr;
         }
       } else if (activeTab === 'extracurricular') {
-        const res = await gradeService.getExtracurriculars(selectedRombelId, undefined, controller.signal);
+        const res = await ekskulService.getRombelExtracurriculars(selectedRombelId, undefined, controller.signal);
         if (isStale()) return;
-        setExtracurriculars(res.extracurriculars || []);
+        if (res.semester?.id) {
+          setTabSemester(res.semester);
+          syncActiveSemester(res.semester);
+        }
+        setRombelEkskuls(res.extracurriculars || []);
       }
     } catch (err: any) {
       if (!isAbortError(err) && !isStale()) {
@@ -603,11 +663,28 @@ export const Attendance: React.FC = () => {
         setLoading(false);
       }
     }
-  }, [selectedRombelId, activeTab, cancelPendingAttendanceAutosave, cancelPendingNotesAutosave]);
+  }, [selectedRombelId, activeTab, activeSemester?.id, syncActiveSemester, cancelPendingAttendanceAutosave, cancelPendingNotesAutosave]);
 
   useEffect(() => {
     fetchTabData();
   }, [fetchTabData]);
+
+  const prevActiveSemIdRef = useRef<string | null>(activeSemester?.id ?? null);
+  useEffect(() => {
+    const nextId = activeSemester?.id ?? null;
+    if (prevActiveSemIdRef.current && nextId && prevActiveSemIdRef.current !== nextId) {
+      cancelPendingAttendanceAutosave();
+      cancelPendingNotesAutosave();
+      isEditingAttendanceRef.current = false;
+      isEditingNotesRef.current = false;
+      setTabSemester(activeSemester);
+      setAttendanceDraftFound(null);
+      setNotesDraftFound(null);
+      setHasUnsavedAttendanceDraft(false);
+      setHasUnsavedNotesDraft(false);
+    }
+    prevActiveSemIdRef.current = nextId;
+  }, [activeSemester, cancelPendingAttendanceAutosave, cancelPendingNotesAutosave]);
 
   // Attendance handlers (memoized so React.memo rows skip unchanged students)
   const handleAttendanceChange = useCallback(
@@ -649,13 +726,14 @@ export const Attendance: React.FC = () => {
     if (!selectedRombelId || attendances.length === 0) return;
 
     const targetRombelId = selectedRombelId;
-    const draftKey = `attendance:${targetRombelId}:all`;
+    const draftKey = buildAttendanceDraftKey(semesterScope, targetRombelId);
     const saveVersion = attendanceEditVersionRef.current;
     const saveStartedAt = Date.now();
     cancelPendingAttendanceAutosave();
 
     const payload = {
       rombel_id: targetRombelId,
+      semester_id: currentSemester?.id || undefined,
       attendances: attendances.map((a) => ({
         student_id: a.student_id,
         sakit: a.sakit,
@@ -704,7 +782,8 @@ export const Attendance: React.FC = () => {
       try {
         await gradeService.batchSaveAttendance(
           targetRombelId,
-          payload.attendances
+          payload.attendances,
+          payload.semester_id
         );
         setSuccessMessage('Presensi kehadiran siswa berhasil disimpan!');
         setTimeout(() => setSuccessMessage(null), 4000);
@@ -782,13 +861,14 @@ export const Attendance: React.FC = () => {
     if (!selectedRombelId || notes.length === 0) return;
 
     const targetRombelId = selectedRombelId;
-    const draftKey = `notes:${targetRombelId}:all`;
+    const draftKey = buildNotesDraftKey(semesterScope, targetRombelId);
     const saveVersion = notesEditVersionRef.current;
     const saveStartedAt = Date.now();
     cancelPendingNotesAutosave();
 
     const payload = {
       rombel_id: targetRombelId,
+      semester_id: currentSemester?.id || undefined,
       notes: notes.map((n) => ({
         student_id: n.student_id,
         catatan: n.catatan,
@@ -835,7 +915,8 @@ export const Attendance: React.FC = () => {
       try {
         await gradeService.batchSaveWaliNotes(
           targetRombelId,
-          payload.notes
+          payload.notes,
+          payload.semester_id
         );
         setSuccessMessage('Catatan perkembangan siswa berhasil disimpan!');
         setTimeout(() => setSuccessMessage(null), 4000);
@@ -892,56 +973,6 @@ export const Attendance: React.FC = () => {
     }
   };
 
-  // Extracurricular handlers
-  const handleAddEkskul = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newEkskul.student_id || !newEkskul.nama_ekskul) return;
-
-    try {
-      setSaving(true);
-      setError(null);
-      await gradeService.saveExtracurricular({
-        student_id: newEkskul.student_id,
-        rombel_id: selectedRombelId,
-        nama_ekskul: newEkskul.nama_ekskul,
-        predikat: newEkskul.predikat,
-        keterangan: newEkskul.keterangan,
-      });
-
-      setShowAddEkskulModal(false);
-      setNewEkskul({
-        student_id: '',
-        nama_ekskul: '',
-        predikat: 'Sangat Baik',
-        keterangan: '',
-      });
-      setSuccessMessage('Ekstrakurikuler berhasil ditambahkan!');
-      setTimeout(() => setSuccessMessage(null), 4000);
-      fetchTabData();
-    } catch (err: any) {
-      setError(err.message || 'Gagal menambahkan ekstrakurikuler');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleDeleteEkskul = async () => {
-    if (!ekskulToDelete) return;
-
-    try {
-      setSaving(true);
-      await gradeService.deleteExtracurricular(ekskulToDelete.id);
-      setEkskulToDelete(null);
-      setSuccessMessage('Ekstrakurikuler berhasil dihapus');
-      setTimeout(() => setSuccessMessage(null), 3000);
-      fetchTabData();
-    } catch (err: any) {
-      setError(err.message || 'Gagal menghapus ekstrakurikuler');
-    } finally {
-      setSaving(false);
-    }
-  };
-
   // Filtered students for debounced quick search
   const filteredAttendances = useMemo(() => {
     if (!debouncedSearchQuery.trim()) return attendances;
@@ -973,98 +1004,100 @@ export const Attendance: React.FC = () => {
     );
   }
 
+  const selectedRombel = rombels.find((r) => r.id === selectedRombelId) || null;
+  const semMeta = getSemesterEventMeta(currentSemester, selectedRombel);
+
   return (
     <div className="space-y-6 max-w-full pb-16">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <h1 className="text-2xl font-bold tracking-tight text-m3-on-surface">
-              Kehadiran & Catatan Siswa
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-m3-secondary-container text-m3-on-secondary-container border border-m3-secondary/20">
-              Pengelolaan Wali Kelas
-            </span>
-
-            {/* Offline & Connection Status Indicator */}
-            {!isOnline ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30">
-                <WifiOff className="w-3.5 h-3.5" />
-                <span>Mode Offline (Penyimpanan Lokal Aktif)</span>
-              </span>
-            ) : unsyncedCount > 0 ? (
-              <span className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-500/15 text-blue-800 dark:text-blue-300 border border-blue-500/30">
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                <span>{unsyncedCount} data antrean offline</span>
-                <button
-                  type="button"
-                  onClick={() => triggerSync()}
-                  disabled={isSyncing}
-                  className="underline hover:text-blue-950 dark:hover:text-blue-200 font-bold cursor-pointer"
-                >
-                  {isSyncing ? 'Menyinkronkan...' : 'Sinkronkan Sekarang'}
-                </button>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30">
-                <Wifi className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Server Terhubung</span>
-              </span>
+      {/* Header Banner */}
+      <GreetingCard
+        badge={
+          semMeta.hasSemester
+            ? `${semMeta.eventName} • ${semMeta.semesterLabel} TA ${semMeta.tahunAjaran}`
+            : 'Pengelolaan Wali Kelas • Kurikulum Merdeka'
+        }
+        title="Kehadiran & Catatan Siswa"
+        description="Rekap presensi kehadiran, catatan perkembangan siswa, dan penilaian kegiatan ekstrakurikuler."
+        actions={
+          <div className="flex items-center gap-2.5 flex-wrap">
+            {activeTab === 'attendance' && (
+              <GreetingCardButton
+                variant="primary"
+                onClick={handleSaveAttendance}
+                disabled={saving || loading || attendances.length === 0}
+                icon={saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+              >
+                {saving ? 'Menyimpan...' : 'Simpan Presensi'}
+              </GreetingCardButton>
             )}
 
-            {activeTab === 'attendance' && hasUnsavedAttendanceDraft && lastAttendanceDraftSavedAt && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs text-m3-on-surface-variant bg-m3-surface-container border border-m3-outline-variant/40">
-                <Database className="w-3.5 h-3.5 text-m3-primary" />
-                <span>Draf presensi tersimpan ({lastAttendanceDraftSavedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})</span>
-              </span>
+            {activeTab === 'notes' && (
+              <GreetingCardButton
+                variant="primary"
+                onClick={handleSaveNotes}
+                disabled={saving || loading || notes.length === 0}
+                icon={saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+              >
+                {saving ? 'Menyimpan...' : 'Simpan Semua Catatan'}
+              </GreetingCardButton>
             )}
 
-            {activeTab === 'notes' && hasUnsavedNotesDraft && lastNotesDraftSavedAt && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs text-m3-on-surface-variant bg-m3-surface-container border border-m3-outline-variant/40">
-                <Database className="w-3.5 h-3.5 text-m3-primary" />
-                <span>Draf catatan tersimpan ({lastNotesDraftSavedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})</span>
-              </span>
+            {activeTab === 'extracurricular' && (
+              <GreetingCardButton
+                variant="secondary"
+                onClick={fetchTabData}
+                disabled={loading}
+                icon={<RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />}
+              >
+                Segarkan Data
+              </GreetingCardButton>
             )}
           </div>
-          <p className="text-sm text-m3-on-surface-variant mt-1">
-            Rekap presensi kehadiran, catatan perkembangan siswa, dan penilaian kegiatan ekstrakurikuler.
-          </p>
-        </div>
+        }
+      />
 
-        {/* Action Button */}
-        <div className="flex items-center gap-2.5">
-          {activeTab === 'attendance' && (
-            <M3Button
-              variant="filled"
-              onClick={handleSaveAttendance}
-              disabled={saving || loading || attendances.length === 0}
-              icon={saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-            >
-              {saving ? 'Menyimpan...' : 'Simpan Presensi'}
-            </M3Button>
-          )}
+      {/* Offline & Connection Status Bar */}
+      <ActiveSemesterBanner semester={currentSemester} rombel={selectedRombel} context="attendance" />
 
-          {activeTab === 'notes' && (
-            <M3Button
-              variant="filled"
-              onClick={handleSaveNotes}
-              disabled={saving || loading || notes.length === 0}
-              icon={saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+      <div className="flex items-center gap-2 flex-wrap text-xs">
+        {!isOnline ? (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-medium bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30">
+            <WifiOff className="w-3.5 h-3.5" />
+            <span>Mode Offline (Penyimpanan Lokal Aktif)</span>
+          </span>
+        ) : unsyncedCount > 0 ? (
+          <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full font-medium bg-blue-500/15 text-blue-800 dark:text-blue-300 border border-blue-500/30">
+            <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+            <span>{unsyncedCount} data antrean offline</span>
+            <button
+              type="button"
+              onClick={() => triggerSync()}
+              disabled={isSyncing}
+              className="underline hover:text-blue-950 dark:hover:text-blue-200 font-bold cursor-pointer"
             >
-              {saving ? 'Menyimpan...' : 'Simpan Semua Catatan'}
-            </M3Button>
-          )}
+              {isSyncing ? 'Menyinkronkan...' : 'Sinkronkan Sekarang'}
+            </button>
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-medium bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30">
+            <Wifi className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+            <span>Server Terhubung</span>
+          </span>
+        )}
 
-          {activeTab === 'extracurricular' && (
-            <M3Button
-              variant="filled"
-              onClick={() => setShowAddEkskulModal(true)}
-              icon={<Plus className="w-4 h-4" />}
-            >
-              Tambah Ekskul
-            </M3Button>
-          )}
-        </div>
+        {activeTab === 'attendance' && hasUnsavedAttendanceDraft && lastAttendanceDraftSavedAt && (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-slate-700 bg-white border border-slate-200 shadow-xs">
+            <Database className="w-3.5 h-3.5 text-blue-600" />
+            <span>Draf presensi tersimpan ({lastAttendanceDraftSavedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})</span>
+          </span>
+        )}
+
+        {activeTab === 'notes' && hasUnsavedNotesDraft && lastNotesDraftSavedAt && (
+          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-slate-700 bg-white border border-slate-200 shadow-xs">
+            <Database className="w-3.5 h-3.5 text-blue-600" />
+            <span>Draf catatan tersimpan ({lastNotesDraftSavedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})</span>
+          </span>
+        )}
       </div>
 
       {/* Draft Recovery Banner for Attendance */}
@@ -1101,7 +1134,7 @@ export const Attendance: React.FC = () => {
             <button
               type="button"
               onClick={async () => {
-                const draftKey = `attendance:${selectedRombelId}:all`;
+                const draftKey = buildAttendanceDraftKey(semesterScope, selectedRombelId);
                 await deleteDraft(draftKey);
                 setAttendanceDraftFound(null);
                 setHasUnsavedAttendanceDraft(false);
@@ -1148,7 +1181,7 @@ export const Attendance: React.FC = () => {
             <button
               type="button"
               onClick={async () => {
-                const draftKey = `notes:${selectedRombelId}:all`;
+                const draftKey = buildNotesDraftKey(semesterScope, selectedRombelId);
                 await deleteDraft(draftKey);
                 setNotesDraftFound(null);
                 setHasUnsavedNotesDraft(false);
@@ -1199,7 +1232,7 @@ export const Attendance: React.FC = () => {
           <div>
             <SearchableRombelSelect
               label="Rombongan Belajar (Kelas)"
-              rombels={user?.wali_kelas_rombel ? rombels.filter((r) => r.id === user.wali_kelas_rombel?.id) : rombels}
+              rombels={availableRombels}
               selectedRombelId={selectedRombelId}
               onSelect={(id) => {
                 cancelPendingAttendanceAutosave();
@@ -1289,7 +1322,7 @@ export const Attendance: React.FC = () => {
               activeTab === 'extracurricular' ? 'bg-m3-surface text-m3-on-surface' : 'bg-m3-surface-variant text-m3-on-surface-variant'
             }`}
           >
-            {extracurriculars.length}
+            {rombelEkskuls.length}
           </span>
         </button>
       </div>
@@ -1396,60 +1429,78 @@ export const Attendance: React.FC = () => {
         </M3Card>
       )}
 
-      {/* Tab 3: Ekstrakurikuler */}
+      {/* Tab 3: Ekstrakurikuler (Read-Only untuk Wali Kelas) */}
       {activeTab === 'extracurricular' && (
-        <div className="space-y-4">
-          <M3Card variant="elevated" className="overflow-hidden p-0">
+        <div className="space-y-4 animate-fadeIn">
+          <div className="p-4 rounded-2xl bg-m3-surface-container border border-m3-outline-variant/40 flex items-start sm:items-center gap-3 text-xs">
+            <Award className="w-5 h-5 text-m3-primary shrink-0 mt-0.5 sm:mt-0" />
+            <div className="space-y-0.5">
+              <p className="font-bold text-m3-on-surface">
+                Penilaian Ekstrakurikuler Terintegrasi
+              </p>
+              <p className="text-m3-on-surface-variant leading-relaxed">
+                Nilai dan predikat kegiatan ekstrakurikuler diinput langsung oleh masing-masing <strong>Guru Pembina Ekskul</strong> lintas kelas dan langsung berstatus <strong>Final</strong> pada rapor siswa. Wali kelas memantau data keikutsertaan siswa secara terpusat (read-only).
+              </p>
+            </div>
+          </div>
+
+          <M3Card variant="elevated" className="overflow-hidden p-0 border border-m3-outline-variant/50">
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[680px] text-left text-xs border-collapse">
+              <table className="w-full min-w-[760px] text-left text-xs border-collapse">
                 <thead>
                   <tr className="bg-m3-surface-container/60 border-b border-m3-outline-variant/30 text-m3-on-surface font-bold">
                     <th className="py-3.5 px-3 w-12 text-center">No</th>
-                    <th className="py-3.5 px-4 min-w-[200px]">Nama Peserta Didik</th>
-                    <th className="py-3.5 px-4 min-w-[160px] border-l border-m3-outline-variant/30">Kegiatan Ekstrakurikuler</th>
+                    <th className="py-3.5 px-4 min-w-[180px]">Nama Peserta Didik</th>
+                    <th className="py-3.5 px-4 min-w-[150px] border-l border-m3-outline-variant/30">Kegiatan Ekstrakurikuler</th>
+                    <th className="py-3.5 px-3 min-w-[130px] border-l border-m3-outline-variant/30">Guru Pembina</th>
                     <th className="py-3.5 px-3 w-32 text-center border-l border-m3-outline-variant/30">Predikat</th>
-                    <th className="py-3.5 px-4 border-l border-m3-outline-variant/30">Keterangan</th>
-                    <th className="py-3.5 px-3 w-16 text-center border-l border-m3-outline-variant/30">Aksi</th>
+                    <th className="py-3.5 px-4 border-l border-m3-outline-variant/30">Keterangan Evaluasi</th>
+                    <th className="py-3.5 px-3 w-28 text-center border-l border-m3-outline-variant/30">Status Rapor</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-m3-outline-variant/20 bg-m3-surface">
                   {loading ? (
                     <tr>
-                      <td colSpan={6} className="py-12 text-center text-m3-on-surface-variant">
+                      <td colSpan={7} className="py-12 text-center text-m3-on-surface-variant">
                         <div className="flex items-center justify-center gap-2">
                           <RefreshCw className="w-4 h-4 animate-spin text-m3-primary" />
-                          <span>Memuat kegiatan ekstrakurikuler...</span>
+                          <span>Memuat data ekstrakurikuler siswa...</span>
                         </div>
                       </td>
                     </tr>
-                  ) : extracurriculars.length === 0 ? (
+                  ) : rombelEkskuls.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-12 text-center text-m3-on-surface-variant">
-                        <Trophy className="w-8 h-8 text-m3-outline mx-auto mb-2" />
-                        <p className="font-semibold text-m3-on-surface">Belum ada kegiatan ekstrakurikuler terdaftar.</p>
+                      <td colSpan={7} className="py-12 text-center text-m3-on-surface-variant">
+                        <Trophy className="w-8 h-8 text-m3-outline mx-auto mb-2 opacity-50" />
+                        <p className="font-semibold text-m3-on-surface">Belum ada siswa rombel ini yang terdaftar di kegiatan ekstrakurikuler.</p>
                         <p className="text-[11px] text-m3-outline mt-0.5">
-                          Klik tombol "Tambah Ekskul" di atas untuk menambahkan partisipasi ekstrakurikuler siswa.
+                          Siswa didaftarkan dan dinilai secara mandiri oleh masing-masing Guru Pembina Ekskul.
                         </p>
                       </td>
                     </tr>
                   ) : (
-                    extracurriculars.map((ek, idx) => (
-                      <tr key={ek.id} className="hover:bg-m3-surface-container/30 transition-colors">
+                    rombelEkskuls.map((ek, idx) => (
+                      <tr key={`${ek.student_id}-${ek.ekskul_id}`} className="hover:bg-m3-surface-container/30 transition-colors">
                         <td className="py-3.5 px-3 text-center text-m3-outline font-medium">{idx + 1}</td>
-                        <td className="py-3.5 px-4 font-bold text-m3-on-surface">
-                          {ek.student?.name || '-'}
+                        <td className="py-3.5 px-4">
+                          <p className="font-bold text-m3-on-surface">{ek.student_name}</p>
+                          <p className="text-[11px] text-m3-on-surface-variant">NISN: {ek.nisn || '-'}</p>
                         </td>
-                        <td className="py-3.5 px-4 border-l border-m3-outline-variant/20 font-semibold text-m3-on-surface">
-                          {ek.nama_ekskul}
+                        <td className="py-3.5 px-4 border-l border-m3-outline-variant/20">
+                          <p className="font-semibold text-m3-on-surface">{ek.nama_ekskul}</p>
+                          <span className="text-[10px] text-m3-on-surface-variant">{ek.kategori}</span>
+                        </td>
+                        <td className="py-3.5 px-3 border-l border-m3-outline-variant/20 text-m3-on-surface font-medium">
+                          {ek.pembina_name || '-'}
                         </td>
                         <td className="py-3.5 px-3 text-center border-l border-m3-outline-variant/20">
                           <span
                             className={`inline-block px-2.5 py-0.5 rounded-full text-xs font-bold ${
                               ek.predikat === 'Sangat Baik'
-                                ? 'bg-emerald-100 text-emerald-950 border border-emerald-300'
+                                ? 'bg-emerald-100 text-emerald-950 border border-emerald-300 dark:bg-emerald-950/40 dark:text-emerald-200'
                                 : ek.predikat === 'Baik'
-                                ? 'bg-blue-100 text-blue-950 border border-blue-300'
-                                : 'bg-amber-100 text-amber-950 border border-amber-300'
+                                ? 'bg-blue-100 text-blue-950 border border-blue-300 dark:bg-blue-950/40 dark:text-blue-200'
+                                : 'bg-amber-100 text-amber-950 border border-amber-300 dark:bg-amber-950/40 dark:text-amber-200'
                             }`}
                           >
                             {ek.predikat}
@@ -1459,15 +1510,10 @@ export const Attendance: React.FC = () => {
                           {ek.keterangan || '-'}
                         </td>
                         <td className="py-3.5 px-3 text-center border-l border-m3-outline-variant/20">
-                          <button
-                            type="button"
-                            onClick={() => setEkskulToDelete(ek)}
-                            className="p-2 rounded-full hover:bg-m3-error-container/40 text-m3-error transition-colors cursor-pointer min-h-[36px] min-w-[36px] flex items-center justify-center mx-auto"
-                            title="Hapus Ekstrakurikuler"
-                            aria-label={`Hapus ekskul ${ek.nama_ekskul}`}
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Final
+                          </span>
                         </td>
                       </tr>
                     ))
@@ -1478,100 +1524,6 @@ export const Attendance: React.FC = () => {
           </M3Card>
         </div>
       )}
-
-      {/* Dialog Tambah Ekskul */}
-      <M3Dialog
-        isOpen={showAddEkskulModal}
-        onClose={() => setShowAddEkskulModal(false)}
-        title="Tambah Kegiatan Ekstrakurikuler Siswa"
-      >
-        <form onSubmit={handleAddEkskul} className="space-y-4">
-          <div>
-            <label className="block text-xs font-bold text-m3-on-surface-variant mb-1.5">
-              Pilih Siswa <span className="text-m3-error">*</span>
-            </label>
-            <select
-              required
-              value={newEkskul.student_id}
-              onChange={(e) => setNewEkskul({ ...newEkskul, student_id: e.target.value })}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-m3-surface border border-m3-outline text-xs sm:text-sm font-semibold text-m3-on-surface focus:outline-none focus:border-m3-primary min-h-[44px]"
-            >
-              <option value="">-- Pilih Siswa --</option>
-              {attendances.map((s) => (
-                <option key={s.student_id} value={s.student_id}>
-                  {s.student_name} ({s.nisn || '-'})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <M3TextField
-            label="Nama Ekstrakurikuler"
-            required
-            placeholder="Misal: Pramuka, PMR, Rohis, Basket, Futsal, dsb."
-            value={newEkskul.nama_ekskul}
-            onChange={(e) => setNewEkskul({ ...newEkskul, nama_ekskul: e.target.value })}
-          />
-
-          <div>
-            <label className="block text-xs font-bold text-m3-on-surface-variant mb-1.5">
-              Predikat
-            </label>
-            <select
-              value={newEkskul.predikat}
-              onChange={(e) => setNewEkskul({ ...newEkskul, predikat: e.target.value })}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-m3-surface border border-m3-outline text-xs sm:text-sm font-semibold text-m3-on-surface focus:outline-none focus:border-m3-primary min-h-[44px]"
-            >
-              <option value="Sangat Baik">Sangat Baik</option>
-              <option value="Baik">Baik</option>
-              <option value="Cukup">Cukup</option>
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-m3-on-surface-variant mb-1.5">
-              Keterangan / Catatan Kegiatan
-            </label>
-            <textarea
-              rows={2}
-              placeholder="Misal: Sangat aktif dalam kegiatan kepramukaan dan latihan rutin mingguan..."
-              value={newEkskul.keterangan}
-              onChange={(e) => setNewEkskul({ ...newEkskul, keterangan: e.target.value })}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-m3-surface border border-m3-outline text-xs sm:text-sm font-medium text-m3-on-surface focus:outline-none focus:border-m3-primary"
-            />
-          </div>
-
-          <div className="flex justify-end gap-2.5 pt-3 border-t border-m3-outline-variant/30">
-            <M3Button variant="text" type="button" onClick={() => setShowAddEkskulModal(false)}>
-              Batal
-            </M3Button>
-            <M3Button variant="filled" type="submit" disabled={saving}>
-              {saving ? 'Menyimpan...' : 'Simpan Ekskul'}
-            </M3Button>
-          </div>
-        </form>
-      </M3Dialog>
-
-      {/* Dialog Konfirmasi Hapus Ekskul */}
-      <M3Dialog
-        isOpen={!!ekskulToDelete}
-        onClose={() => setEkskulToDelete(null)}
-        title="Hapus Ekstrakurikuler"
-      >
-        <div className="space-y-4">
-          <p className="text-xs sm:text-sm text-m3-on-surface leading-relaxed">
-            Apakah Anda yakin ingin menghapus kegiatan ekstrakurikuler <strong>{ekskulToDelete?.nama_ekskul}</strong> untuk siswa <strong>{ekskulToDelete?.student?.name}</strong>?
-          </p>
-          <div className="pt-3 border-t border-m3-outline-variant/30 flex justify-end gap-2.5">
-            <M3Button variant="text" onClick={() => setEkskulToDelete(null)}>
-              Batal
-            </M3Button>
-            <M3Button variant="danger" onClick={handleDeleteEkskul} disabled={saving}>
-              {saving ? 'Menghapus...' : 'Ya, Hapus'}
-            </M3Button>
-          </div>
-        </div>
-      </M3Dialog>
     </div>
   );
 };

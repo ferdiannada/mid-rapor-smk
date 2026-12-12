@@ -17,6 +17,7 @@ import { isAbortError } from '../services/api';
 import { Rombel, Student, PklStudentReportData } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Button, M3Card, M3TextField } from '../components/m3';
+import { ActiveSemesterBanner } from '../components/common/ActiveSemesterBanner';
 
 const formatNisNisn = (st?: { nis?: string; nisn?: string }) => {
   if (!st) return '-';
@@ -48,11 +49,18 @@ const formatSchoolAddress = (data: PklStudentReportData) => {
 };
 
 export const PklReports: React.FC = () => {
-  const { user } = useAuth();
-  const canDownloadZip = user?.role === 'admin' || Boolean(user?.wali_kelas_rombel) || Boolean(user?.is_k3);
+  const { user, activeSemester } = useAuth();
+  const canDownloadZip =
+    user?.role === 'admin' ||
+    Boolean(user?.wali_kelas_rombel || (user?.wali_kelas_rombels && user.wali_kelas_rombels.length > 0)) ||
+    Boolean(user?.is_k3);
 
   const [rombels, setRombels] = useState<Rombel[]>([]);
   const [selectedRombelId, setSelectedRombelId] = useState<string>('');
+  const selectedRombel = useMemo(
+    () => rombels.find((r) => r.id === selectedRombelId) || null,
+    [rombels, selectedRombelId]
+  );
   const [students, setStudents] = useState<Student[]>([]);
   const [selectedStudentId, setSelectedStudentId] = useState<string>('');
   const [reportData, setReportData] = useState<PklStudentReportData | null>(null);
@@ -234,6 +242,8 @@ export const PklReports: React.FC = () => {
           )}
         </div>
       </div>
+
+      <ActiveSemesterBanner semester={activeSemester} rombel={selectedRombel} context="pkl" className="no-print" />
 
       {error && (
         <div role="alert" className="no-print p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-xs font-semibold flex items-center gap-2">

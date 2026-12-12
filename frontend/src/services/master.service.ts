@@ -22,8 +22,8 @@ export const masterService = {
   },
 
   // Semesters
-  async getSemesters(): Promise<{ semesters: Semester[] }> {
-    return api.get<{ semesters: Semester[] }>('/semesters');
+  async getSemesters(options?: { bypassCache?: boolean }): Promise<{ semesters: Semester[] }> {
+    return api.get<{ semesters: Semester[] }>('/semesters', { bypassCache: options?.bypassCache });
   },
 
   async createSemester(input: {
@@ -35,7 +35,7 @@ export const masterService = {
     return api.post('/admin/semesters', input);
   },
 
-  async activateSemester(id: string): Promise<{ message: string }> {
+  async activateSemester(id: string): Promise<{ message: string; semester?: Semester }> {
     return api.put(`/admin/semesters/${id}/activate`);
   },
 
@@ -206,6 +206,12 @@ export const masterService = {
     waliKelasId: string | null
   ): Promise<{ message: string; rombel: Rombel }> {
     return api.put(`/admin/rombels/${rombelId}/wali-kelas`, { wali_kelas_id: waliKelasId ?? '' });
+  },
+
+  async removeWaliKelas(
+    rombelId: string
+  ): Promise<{ message: string; rombel: Rombel }> {
+    return api.delete(`/admin/rombels/${rombelId}/wali-kelas`);
   },
 
   // Penugasan Mengajar

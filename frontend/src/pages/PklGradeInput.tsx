@@ -11,9 +11,11 @@ import {
 } from 'lucide-react';
 import { pklService } from '../services/pkl.service';
 import { isAbortError } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { PklGroup, PklLearningObjective, PklStudentGradeRow } from '../types';
 import { M3Button, M3Card } from '../components/m3';
 import { Skeleton } from '../components/common/Skeleton';
+import { ActiveSemesterBanner } from '../components/common/ActiveSemesterBanner';
 
 interface PklStudentGradeCardProps {
   row: PklStudentGradeRow;
@@ -163,6 +165,7 @@ const PklStudentGradeCard: React.FC<PklStudentGradeCardProps> = React.memo(
 PklStudentGradeCard.displayName = 'PklStudentGradeCard';
 
 export const PklGradeInput: React.FC = () => {
+  const { activeSemester } = useAuth();
   const [groups, setGroups] = useState<PklGroup[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<string>('');
   const [activeGroup, setActiveGroup] = useState<PklGroup | null>(null);
@@ -410,6 +413,9 @@ export const PklGradeInput: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Active Period Banner */}
+      <ActiveSemesterBanner semester={activeSemester} context="pkl" />
 
       {/* Feedback Alerts */}
       {errorMsg && (

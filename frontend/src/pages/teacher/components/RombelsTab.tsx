@@ -5,6 +5,7 @@ import {
   Layers,
   RefreshCw,
   AlertCircle,
+  UserX,
 } from 'lucide-react';
 import { Rombel, TeacherItem } from '../../../types';
 import { PaginationBar } from '../../../components/common/PaginationBar';
@@ -16,6 +17,7 @@ interface RombelsTabProps {
   teachers: TeacherItem[];
   isLoading: boolean;
   onAssignWali: (rombel?: Rombel) => void;
+  onRemoveWali: (rombel: Rombel) => void;
 }
 
 export const RombelsTab: React.FC<RombelsTabProps> = ({
@@ -23,6 +25,7 @@ export const RombelsTab: React.FC<RombelsTabProps> = ({
   teachers,
   isLoading,
   onAssignWali,
+  onRemoveWali,
 }) => {
   const [rombelSearch, setRombelSearch] = useState('');
   const debouncedRombelSearch = useDebouncedValue(rombelSearch, 200);
@@ -237,9 +240,22 @@ export const RombelsTab: React.FC<RombelsTabProps> = ({
 
                     {/* Wali Kelas Section */}
                     <div className="mt-4 p-3 rounded-xl bg-slate-50 border border-slate-200/70">
-                      <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-2">
-                        Wali Kelas
-                      </p>
+                      <div className="flex items-center justify-between mb-2">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                          Wali Kelas
+                        </p>
+                        {hasWali && (
+                          <button
+                            type="button"
+                            onClick={() => onRemoveWali(rombel)}
+                            className="text-[11px] font-bold text-rose-700 hover:text-rose-900 inline-flex items-center gap-1 cursor-pointer transition-colors"
+                            title={`Batalkan penugasan ${wali?.name || 'wali kelas'} untuk ${rombel.name}`}
+                          >
+                            <UserX className="w-3.5 h-3.5 text-rose-600" />
+                            <span>Batalkan</span>
+                          </button>
+                        )}
+                      </div>
                       {hasWali && wali ? (
                         <div className="flex items-center gap-3">
                           <div className="w-8 h-8 rounded-lg bg-blue-100 text-m3-primary flex items-center justify-center font-bold text-xs shrink-0">
@@ -263,20 +279,33 @@ export const RombelsTab: React.FC<RombelsTabProps> = ({
 
                   {/* Card Footer Actions */}
                   <div className="mt-4 pt-3.5 border-t border-slate-100 flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-slate-400 font-mono truncate max-w-[120px]" title={rombel.id}>
+                    <span className="text-[11px] text-slate-400 font-mono truncate max-w-[100px]" title={rombel.id}>
                       {rombel.id.slice(0, 10)}...
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => onAssignWali(rombel)}
-                      className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer border min-h-[38px] ${
-                        hasWali
-                          ? 'bg-blue-50 hover:bg-blue-100 text-m3-primary border-blue-200'
-                          : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border-amber-300'
-                      }`}
-                    >
-                      {hasWali ? 'Ganti Wali Kelas' : 'Tetapkan Wali'}
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {hasWali && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveWali(rombel)}
+                          className="px-3 py-1.5 rounded-xl text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors cursor-pointer min-h-[38px] flex items-center gap-1.5"
+                          title={`Batalkan penugasan wali kelas untuk ${rombel.name}`}
+                        >
+                          <UserX className="w-3.5 h-3.5 text-rose-600" />
+                          <span>Hapus</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onAssignWali(rombel)}
+                        className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer border min-h-[38px] ${
+                          hasWali
+                            ? 'bg-blue-50 hover:bg-blue-100 text-m3-primary border-blue-200'
+                            : 'bg-amber-100 hover:bg-amber-200 text-amber-900 border-amber-300'
+                        }`}
+                      >
+                        {hasWali ? 'Ganti Wali' : 'Tetapkan Wali'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               );

@@ -16,8 +16,9 @@ import {
   Wifi,
   WifiOff,
   Database,
+  GraduationCap,
 } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
 import { gradeService } from '../services/grade.service';
@@ -36,16 +37,38 @@ import {
 } from '../services/offline';
 import {
   Rombel,
+  Semester,
   Student,
   Subject,
   TeachingAssignment,
   LearningObjective,
   GradeSheetResponse,
+  TeamTeachingStatus,
 } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
 import { GradeStudentRow, LocalStudentGrade } from '../components/grade/GradeStudentRow';
+import { GreetingCard, GreetingCardButton } from '../components/common/GreetingCard';
+import { ActiveSemesterBanner } from '../components/common/ActiveSemesterBanner';
+import { getSemesterEventMeta } from '../utils/semester';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
+
+const buildGradeDraftKey = (
+  semesterId: string | undefined,
+  userId: string | undefined,
+  rombelId: string,
+  subjectId: string,
+  adminGuruId?: string
+): string =>
+  `grades:${semesterId || 'active'}:${userId || 'default'}:${rombelId}:${subjectId}${adminGuruId ? `:${adminGuruId}` : ''}`;
+
+const buildGradeSheetCacheKey = (
+  semesterId: string | undefined,
+  rombelId: string,
+  subjectId: string,
+  adminGuruId?: string
+): string =>
+  `grade_sheet:${semesterId || 'active'}:${rombelId}:${subjectId}${adminGuruId ? `:${adminGuruId}` : ''}`;
 
 interface TpHeaderCellProps {
   tp: LearningObjective;
@@ -174,7 +197,10 @@ function generateLocalDeskripsiCapaian(
 }
 
 export const GradeInput: React.FC = () => {
-  const { user } = useAuth();
+  const { user, activeSemester, syncActiveSemester } = useAuth();
+  const [searchParams] = useSearchParams();
+  const queryRombelId = searchParams.get('rombel_id') || '';
+  const querySubjectId = searchParams.get('subject_id') || '';
   const isAdmin = user?.role === 'admin';
 
   // Selection state
@@ -184,6 +210,10 @@ export const GradeInput: React.FC = () => {
 
   const [selectedRombelId, setSelectedRombelId] = useState<string>('');
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>('');
+  const [selectedGuruId, setSelectedGuruId] = useState<string>('');
+  const [sheetSemester, setSheetSemester] = useState<Semester | null>(null);
+  const currentSemester = sheetSemester || activeSemester;
+  const semesterScope = currentSemester?.id || 'active';
 
   // Offline sync & draft states
   const { isOnline, unsyncedCount, isSyncing, triggerSync } = useOfflineSync();
@@ -198,10 +228,13 @@ export const GradeInput: React.FC = () => {
   const editVersionRef = useRef<number>(0);
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeFormKeyRef = useRef<string>('');
+  const adminGuruScope = isAdmin && selectedGuruId ? selectedGuruId : '';
   useEffect(() => {
     activeFormKeyRef.current =
-      selectedRombelId && selectedSubjectId ? `grades:${selectedRombelId}:${selectedSubjectId}` : '';
-  }, [selectedRombelId, selectedSubjectId]);
+      selectedRombelId && selectedSubjectId
+        ? buildGradeDraftKey(semesterScope, user?.id, selectedRombelId, selectedSubjectId, adminGuruScope)
+        : '';
+  }, [semesterScope, user?.id, selectedRombelId, selectedSubjectId, adminGuruScope]);
 
   const cancelPendingAutosave = useCallback(() => {
     if (autosaveTimerRef.current !== null) {
@@ -219,6 +252,7 @@ export const GradeInput: React.FC = () => {
 
   const [tps, setTps] = useState<LearningObjective[]>([]);
   const [studentsGrades, setStudentsGrades] = useState<LocalStudentGrade[]>([]);
+  const [teamTeaching, setTeamTeaching] = useState<TeamTeachingStatus | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const debouncedSearchQuery = useDebouncedValue(searchQuery, 200);
 
@@ -238,7 +272,7 @@ export const GradeInput: React.FC = () => {
       return;
     }
 
-    const targetDraftKey = `grades:${selectedRombelId}:${selectedSubjectId}`;
+    const targetDraftKey = buildGradeDraftKey(semesterScope, user?.id, selectedRombelId, selectedSubjectId, adminGuruScope);
     const targetEditVersion = editVersionRef.current;
 
     cancelPendingAutosave();
@@ -272,7 +306,7 @@ export const GradeInput: React.FC = () => {
     }, 500);
 
     return cancelPendingAutosave;
-  }, [studentsGrades, selectedRombelId, selectedSubjectId, tps, user?.id, cancelPendingAutosave]);
+  }, [studentsGrades, semesterScope, selectedRombelId, selectedSubjectId, adminGuruScope, tps, user?.id, cancelPendingAutosave]);
 
   // Load initial selections (Rombels, Subjects, Assignments) with offline cache support
   useEffect(() => {
@@ -324,18 +358,33 @@ export const GradeInput: React.FC = () => {
           setAssignments(myAssignments);
 
           if (myAssignments.length > 0) {
-            setSelectedRombelId(myAssignments[0].rombel_id);
-            setSelectedSubjectId(myAssignments[0].subject_id);
+            const matched =
+              queryRombelId && querySubjectId
+                ? myAssignments.find(
+                    (a) => a.rombel_id === queryRombelId && a.subject_id === querySubjectId
+                  )
+                : queryRombelId
+                ? myAssignments.find((a) => a.rombel_id === queryRombelId)
+                : undefined;
+            const initial = matched || myAssignments[0];
+            setSelectedRombelId(initial.rombel_id);
+            setSelectedSubjectId(initial.subject_id);
           } else {
             setSelectedRombelId('');
             setSelectedSubjectId('');
           }
         } else {
           if (activeRombels.length > 0) {
-            setSelectedRombelId(activeRombels[0].id);
+            const matchedRombel = queryRombelId
+              ? activeRombels.find((r) => r.id === queryRombelId)
+              : undefined;
+            setSelectedRombelId((matchedRombel || activeRombels[0]).id);
           }
           if (subs.length > 0) {
-            setSelectedSubjectId(subs[0].id);
+            const matchedSubject = querySubjectId
+              ? subs.find((s) => s.id === querySubjectId)
+              : undefined;
+            setSelectedSubjectId((matchedSubject || subs[0]).id);
           }
         }
       } catch (err: any) {
@@ -346,7 +395,7 @@ export const GradeInput: React.FC = () => {
     };
 
     fetchPrerequisites();
-  }, [isAdmin]);
+  }, [isAdmin, queryRombelId, querySubjectId]);
 
   // Available rombels: filtered to only classes taught by the teacher (or all for admin)
   const availableRombels = useMemo(() => {
@@ -375,6 +424,8 @@ export const GradeInput: React.FC = () => {
     isUserEditingRef.current = false;
     setDraftFound(null);
     setHasUnsavedDraft(false);
+    setTeamTeaching(null);
+    setSelectedGuruId('');
     setError(null);
     setSelectedRombelId(newRombelId);
 
@@ -401,6 +452,8 @@ export const GradeInput: React.FC = () => {
     isUserEditingRef.current = false;
     setDraftFound(null);
     setHasUnsavedDraft(false);
+    setTeamTeaching(null);
+    setSelectedGuruId('');
     setError(null);
     setSelectedSubjectId(newSubjectId);
   };
@@ -421,12 +474,13 @@ export const GradeInput: React.FC = () => {
   const activeFetchIdRef = useRef<number>(0);
   const sheetAbortRef = useRef<AbortController | null>(null);
 
-  // Load Grade Sheet when rombel and subject change
+  // Load Grade Sheet when rombel, subject, or selected admin guru changes
   const fetchGradeSheet = useCallback(async () => {
     if (!selectedRombelId || !selectedSubjectId) {
       sheetAbortRef.current?.abort();
       setStudentsGrades([]);
       setTps([]);
+      setTeamTeaching(null);
       setDraftFound(null);
       setHasUnsavedDraft(false);
       return;
@@ -446,7 +500,7 @@ export const GradeInput: React.FC = () => {
     sheetAbortRef.current = controller;
 
     const currentFetchId = ++activeFetchIdRef.current;
-    const draftKey = `grades:${selectedRombelId}:${selectedSubjectId}`;
+    const fallbackSemScope = activeSemester?.id || 'active';
     cancelPendingAutosave();
     isUserEditingRef.current = false;
 
@@ -454,43 +508,57 @@ export const GradeInput: React.FC = () => {
       setLoading(true);
       setError(null);
 
-      const localDraft = await getDraft<{
-        studentsGrades: LocalStudentGrade[];
-        tps: LearningObjective[];
-        savedAt: number;
-      }>(draftKey);
-
       let res: GradeSheetResponse | null = null;
+      let resolvedSemScope = fallbackSemScope;
       try {
         res = await gradeService.getGradeSheet(
           selectedRombelId,
           selectedSubjectId,
           undefined,
+          adminGuruScope || undefined,
           controller.signal
         );
-        saveMasterCache(`grade_sheet:${selectedRombelId}:${selectedSubjectId}`, res);
+        if (res.semester?.id) {
+          resolvedSemScope = res.semester.id;
+        }
+        saveMasterCache(
+          buildGradeSheetCacheKey(resolvedSemScope, selectedRombelId, selectedSubjectId, adminGuruScope),
+          res
+        );
       } catch (fetchErr: any) {
         if (isAbortError(fetchErr) || controller.signal.aborted) {
           return;
         }
-        if (localDraft && localDraft.studentsGrades && localDraft.studentsGrades.length > 0) {
+        const offlineDraftKey = buildGradeDraftKey(fallbackSemScope, user?.id, selectedRombelId, selectedSubjectId, adminGuruScope);
+        const offlineDraft = await getDraft<{
+          studentsGrades: LocalStudentGrade[];
+          tps: LearningObjective[];
+          savedAt: number;
+        }>(offlineDraftKey);
+
+        if (offlineDraft && offlineDraft.studentsGrades && offlineDraft.studentsGrades.length > 0) {
           if (currentFetchId !== activeFetchIdRef.current) return;
-          setTps(localDraft.tps || []);
-          setStudentsGrades(localDraft.studentsGrades);
+          setTps(offlineDraft.tps || []);
+          setStudentsGrades(offlineDraft.studentsGrades);
           setHasUnsavedDraft(true);
-          setLastDraftSavedAt(new Date(localDraft.savedAt));
+          setLastDraftSavedAt(new Date(offlineDraft.savedAt));
           setDraftFound(null);
           setSuccessMessage(
-            `Mode Offline: Menampilkan draf nilai lokal komputer Anda (tersimpan ${new Date(localDraft.savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}).`
+            `Mode Offline: Menampilkan draf nilai lokal komputer Anda (tersimpan ${new Date(offlineDraft.savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}).`
           );
           setLoading(false);
           return;
         }
 
-        const cachedSheet = await getMasterCache<GradeSheetResponse>(`grade_sheet:${selectedRombelId}:${selectedSubjectId}`);
+        const cachedSheet = await getMasterCache<GradeSheetResponse>(
+          buildGradeSheetCacheKey(fallbackSemScope, selectedRombelId, selectedSubjectId, adminGuruScope)
+        );
         if (cachedSheet && cachedSheet.students && cachedSheet.students.length > 0) {
           if (currentFetchId !== activeFetchIdRef.current) return;
           res = cachedSheet;
+          if (cachedSheet.semester?.id) {
+            resolvedSemScope = cachedSheet.semester.id;
+          }
           setSuccessMessage('Mode Offline: Memuat lembar penilaian dari cache lokal komputer Anda.');
         } else {
           const cachedStudents = await getMasterCache<Student[]>(`students:${selectedRombelId}`);
@@ -500,7 +568,7 @@ export const GradeInput: React.FC = () => {
             const currentSub = subjects.find((s) => s.id === selectedSubjectId) || ({ id: selectedSubjectId, nama: 'Mata Pelajaran' } as any);
             res = {
               status: 'ok',
-              semester: { id: '', tahun_ajaran: '', semester: 1, is_active: true } as any,
+              semester: activeSemester || ({ id: '', tahun_ajaran: '', semester: 1, jenis_rapor: 'mid', is_active: true } as Semester),
               rombel: currentRombel,
               subject: currentSub,
               learning_objectives: [],
@@ -526,7 +594,23 @@ export const GradeInput: React.FC = () => {
         return;
       }
 
+      if (res.semester?.id) {
+        setSheetSemester(res.semester);
+        syncActiveSemester(res.semester);
+      }
+
+      const localDraft = await getDraft<{
+        studentsGrades: LocalStudentGrade[];
+        tps: LearningObjective[];
+        savedAt: number;
+      }>(buildGradeDraftKey(resolvedSemScope, user?.id, selectedRombelId, selectedSubjectId, adminGuruScope));
+
+      if (currentFetchId !== activeFetchIdRef.current || controller.signal.aborted) {
+        return;
+      }
+
       setTps(res.learning_objectives || []);
+      setTeamTeaching(res.team_teaching || null);
 
       const mapped: LocalStudentGrade[] = (res.students || []).map((st) => {
         const tpMap: Record<string, number> = {};
@@ -567,7 +651,7 @@ export const GradeInput: React.FC = () => {
         setLoading(false);
       }
     }
-  }, [selectedRombelId, selectedSubjectId, isAdmin, assignments, rombels, subjects, cancelPendingAutosave]);
+  }, [selectedRombelId, selectedSubjectId, adminGuruScope, user?.id, isAdmin, assignments, rombels, subjects, activeSemester, syncActiveSemester, cancelPendingAutosave]);
 
   useEffect(() => {
     fetchGradeSheet();
@@ -575,6 +659,20 @@ export const GradeInput: React.FC = () => {
       sheetAbortRef.current?.abort();
     };
   }, [fetchGradeSheet]);
+
+  // Refetch immediately if Admin switches the active semester while this page is open
+  const prevActiveSemIdRef = useRef<string | null>(activeSemester?.id ?? null);
+  useEffect(() => {
+    const nextId = activeSemester?.id ?? null;
+    if (prevActiveSemIdRef.current && nextId && prevActiveSemIdRef.current !== nextId) {
+      cancelPendingAutosave();
+      isUserEditingRef.current = false;
+      setSheetSemester(activeSemester);
+      setDraftFound(null);
+      setHasUnsavedDraft(false);
+    }
+    prevActiveSemIdRef.current = nextId;
+  }, [activeSemester, cancelPendingAutosave]);
 
   // Handle toggling TP achievement (1 = Tercapai, 0 = Belum)
   const handleToggleTp = useCallback((studentId: string, tpId: string) => {
@@ -661,7 +759,7 @@ export const GradeInput: React.FC = () => {
   const handleGenerateDescriptions = async () => {
     if (!selectedSubjectId || studentsGrades.length === 0 || tps.length === 0) return;
 
-    const targetFormKey = `grades:${selectedRombelId}:${selectedSubjectId}`;
+    const targetFormKey = buildGradeDraftKey(semesterScope, user?.id, selectedRombelId, selectedSubjectId, adminGuruScope);
     const tpsSnapshot = tps;
 
     try {
@@ -695,6 +793,7 @@ export const GradeInput: React.FC = () => {
         const res = await gradeService.generateAutoDescriptions(selectedSubjectId, payload, {
           rombel_id: selectedRombelId,
           tingkat: currentRombel?.tingkat,
+          guru_id: adminGuruScope || undefined,
         });
 
         // Discard response if user switched class/subject while generation was in flight
@@ -778,7 +877,7 @@ export const GradeInput: React.FC = () => {
   const handleSaveGrades = async () => {
     if (!selectedRombelId || !selectedSubjectId || studentsGrades.length === 0) return;
 
-    const draftKey = `grades:${selectedRombelId}:${selectedSubjectId}`;
+    const draftKey = buildGradeDraftKey(semesterScope, user?.id, selectedRombelId, selectedSubjectId, adminGuruScope);
     const saveVersion = editVersionRef.current;
     const saveStartedAt = Date.now();
     // Cancel pending debounced autosave immediately so it cannot resurrect a stale draft after save
@@ -787,6 +886,8 @@ export const GradeInput: React.FC = () => {
     const payload = {
       rombel_id: selectedRombelId,
       subject_id: selectedSubjectId,
+      semester_id: currentSemester?.id || undefined,
+      guru_id: adminGuruScope || undefined,
       grades: studentsGrades.map((s) => ({
         student_id: s.student_id,
         nilai_akhir: s.nilai_akhir,
@@ -939,87 +1040,78 @@ export const GradeInput: React.FC = () => {
     return count;
   }, [isBulkOpen, studentsGrades]);
 
-  if (isAdmin) {
-    return (
-      <div className="p-8 max-w-xl mx-auto text-center space-y-4 bg-m3-surface rounded-3xl border border-m3-outline-variant/30 mt-8">
-        <div className="w-12 h-12 rounded-2xl bg-m3-primary-container text-m3-primary flex items-center justify-center mx-auto">
-          <Award className="w-6 h-6" />
-        </div>
-        <h2 className="text-lg font-bold text-m3-on-surface">Fitur Khusus Guru Pengampu</h2>
-        <p className="text-xs text-m3-on-surface-variant leading-relaxed">
-          Input nilai formatif dan sumatif per Tujuan Pembelajaran dilakukan langsung oleh Guru mata pelajaran terkait. Administrator dapat memantau hasil pengisian nilai melalui menu Rekap Nilai Siswa atau Cetak Rapor.
-        </p>
-        <div className="pt-2">
-          <Link to="/grades/recap">
-            <M3Button variant="filled">Buka Rekap Nilai Siswa</M3Button>
-          </Link>
-        </div>
-      </div>
-    );
-  }
+  const semMeta = getSemesterEventMeta(currentSemester, currentRombel);
 
   return (
     <div className="space-y-6 max-w-full pb-16">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <h1 className="text-2xl font-bold tracking-tight text-m3-on-surface">
-              Input Nilai Mata Pelajaran
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-m3-secondary-container text-m3-on-secondary-container border border-m3-secondary/20">
-              Kurikulum Merdeka • Centang TP & Nilai Akhir
-            </span>
-
-            {/* Offline & Connection Status Indicator */}
-            {!isOnline ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30">
-                <WifiOff className="w-3.5 h-3.5" />
-                <span>Mode Offline (Penyimpanan Lokal Aktif)</span>
-              </span>
-            ) : unsyncedCount > 0 ? (
-              <span className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-500/15 text-blue-800 dark:text-blue-300 border border-blue-500/30">
-                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                <span>{unsyncedCount} data antrean offline</span>
-                <button
-                  type="button"
-                  onClick={() => triggerSync()}
-                  disabled={isSyncing}
-                  className="underline hover:text-blue-950 dark:hover:text-blue-200 font-bold cursor-pointer"
-                >
-                  {isSyncing ? 'Menyinkronkan...' : 'Sinkronkan Sekarang'}
-                </button>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30">
-                <Wifi className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Server Terhubung</span>
-              </span>
-            )}
-
-            {hasUnsavedDraft && lastDraftSavedAt && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs text-m3-on-surface-variant bg-m3-surface-container border border-m3-outline-variant/40">
-                <Database className="w-3.5 h-3.5 text-m3-primary" />
-                <span>Draf tersimpan ({lastDraftSavedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})</span>
-              </span>
-            )}
-          </div>
-          <p className="text-sm text-m3-on-surface-variant mt-1">
-            Tandai ketercapaian Tujuan Pembelajaran (TP: Tercapai / Belum) per peserta didik dan input Nilai Akhir untuk menyusun deskripsi capaian rapor.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2.5 flex-wrap">
+      {/* Header Banner */}
+      <GreetingCard
+        badge={
+          semMeta.hasSemester
+            ? `${semMeta.eventName} • ${semMeta.semesterLabel} TA ${semMeta.tahunAjaran}`
+            : 'Kurikulum Merdeka • Penilaian Formatif & Sumatif'
+        }
+        title={
+          semMeta.hasSemester
+            ? `Input Nilai ${semMeta.eventName}`
+            : 'Input Nilai Mata Pelajaran'
+        }
+        description="Tandai ketercapaian Tujuan Pembelajaran (TP) per peserta didik dan input Nilai Akhir untuk menyusun deskripsi capaian rapor secara otomatis."
+        actions={
           <Link to={selectedSubjectId ? `/learning-objectives?subjectId=${selectedSubjectId}${currentRombel?.tingkat ? `&tingkat=${currentRombel.tingkat}` : ''}` : '/learning-objectives'}>
-            <M3Button
-              variant="outlined"
+            <GreetingCardButton
+              variant="primary"
               icon={<Target className="w-4 h-4" />}
               title="Atur Capaian & Tujuan Pembelajaran (TP) mata pelajaran ini"
             >
               Kelola TP ({tps.length})
-            </M3Button>
+            </GreetingCardButton>
           </Link>
+        }
+      />
 
+      {/* Active Assessment Event Banner */}
+      <ActiveSemesterBanner semester={currentSemester} rombel={currentRombel} context="grade" />
+
+      {/* Action Toolbar & Connection Bar */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 flex-wrap">
+        {/* Offline & Connection Status Indicator */}
+        <div className="flex items-center gap-2 flex-wrap text-xs">
+          {!isOnline ? (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-medium bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30">
+              <WifiOff className="w-3.5 h-3.5" />
+              <span>Mode Offline (Penyimpanan Lokal Aktif)</span>
+            </span>
+          ) : unsyncedCount > 0 ? (
+            <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full font-medium bg-blue-500/15 text-blue-800 dark:text-blue-300 border border-blue-500/30">
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+              <span>{unsyncedCount} data antrean offline</span>
+              <button
+                type="button"
+                onClick={() => triggerSync()}
+                disabled={isSyncing}
+                className="underline hover:text-blue-950 dark:hover:text-blue-200 font-bold cursor-pointer"
+              >
+                {isSyncing ? 'Menyinkronkan...' : 'Sinkronkan Sekarang'}
+              </button>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-medium bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30">
+              <Wifi className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span>Server Terhubung</span>
+            </span>
+          )}
+
+          {hasUnsavedDraft && lastDraftSavedAt && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-slate-700 bg-white border border-slate-200 shadow-xs">
+              <Database className="w-3.5 h-3.5 text-blue-600" />
+              <span>Draf tersimpan ({lastDraftSavedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })})</span>
+            </span>
+          )}
+        </div>
+
+        {/* Grade Operation Buttons */}
+        <div className="flex items-center gap-2.5 flex-wrap">
           <M3Button
             variant="tonal"
             onClick={() => setIsBulkOpen(true)}
@@ -1087,7 +1179,7 @@ export const GradeInput: React.FC = () => {
             <button
               type="button"
               onClick={async () => {
-                const draftKey = `grades:${selectedRombelId}:${selectedSubjectId}`;
+                const draftKey = buildGradeDraftKey(semesterScope, user?.id, selectedRombelId, selectedSubjectId, adminGuruScope);
                 await deleteDraft(draftKey);
                 setDraftFound(null);
                 setHasUnsavedDraft(false);
@@ -1097,6 +1189,137 @@ export const GradeInput: React.FC = () => {
               Abaikan & Hapus
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Administrator Banner for Single Teacher */}
+      {isAdmin && teamTeaching && !teamTeaching.is_team_teaching && teamTeaching.teachers && teamTeaching.teachers.length > 0 && (
+        <div className="p-3.5 rounded-2xl bg-m3-surface-container-low border border-m3-outline-variant/40 flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-m3-primary/10 text-m3-primary flex items-center justify-center shrink-0">
+              <GraduationCap className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="font-semibold text-m3-on-surface truncate">
+                Guru Pengampu: {teamTeaching.teachers[0].guru_name}
+              </p>
+              <p className="text-[10px] text-m3-on-surface-variant truncate">
+                {teamTeaching.teachers[0].has_submitted ? 'Status: Nilai sudah diinput' : 'Status: Belum ada input nilai'}
+              </p>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-full text-[10px] font-semibold bg-m3-primary/10 text-m3-primary shrink-0">
+            Mode Administrator
+          </span>
+        </div>
+      )}
+
+      {/* Team Teaching Banner */}
+      {teamTeaching?.is_team_teaching && (
+        <div className="p-4 rounded-2xl bg-m3-surface-container border border-m3-outline-variant/50 text-xs flex flex-col gap-3 animate-fadeIn">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="w-2.5 h-2.5 rounded-full bg-blue-500 animate-pulse" />
+              <h4 className="font-bold text-sm text-m3-on-surface">
+                Team Teaching ({teamTeaching.total_teachers} Guru Pengampu)
+              </h4>
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                  teamTeaching.is_complete
+                    ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30'
+                    : 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30'
+                }`}
+              >
+                {teamTeaching.is_complete
+                  ? 'Nilai Rapor Lengkap'
+                  : `${teamTeaching.submitted_teachers}/${teamTeaching.total_teachers} Guru Menginput`}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-xs text-m3-on-surface-variant">
+              {teamTeaching.is_complete ? (
+                <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Rapor Terbuka (Rata-rata Setara)
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-medium">
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  Rapor Terkunci (Menunggu Semua Pengampu)
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 pt-1 border-t border-m3-outline-variant/30">
+            {teamTeaching.teachers.map((teacher) => {
+              const isSelected = selectedGuruId
+                ? selectedGuruId === teacher.guru_id
+                : teacher.is_current_user;
+              const selectTeacher = () => {
+                cancelPendingAutosave();
+                isUserEditingRef.current = false;
+                setDraftFound(null);
+                setHasUnsavedDraft(false);
+                setSelectedGuruId(teacher.guru_id);
+              };
+              return (
+                <div
+                  key={teacher.guru_id}
+                  role={isAdmin ? 'button' : undefined}
+                  tabIndex={isAdmin ? 0 : undefined}
+                  onClick={isAdmin ? selectTeacher : undefined}
+                  onKeyDown={
+                    isAdmin
+                      ? (e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            selectTeacher();
+                          }
+                        }
+                      : undefined
+                  }
+                  className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${
+                    isAdmin ? 'cursor-pointer hover:border-m3-primary/60 transition' : ''
+                  } ${
+                    isSelected
+                      ? 'bg-m3-primary/5 border-m3-primary/40 font-medium ring-1 ring-m3-primary/40'
+                      : 'bg-m3-surface border-m3-outline-variant/30'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-m3-on-surface truncate">
+                      {teacher.guru_name}{' '}
+                      {teacher.is_current_user && !isAdmin && (
+                        <span className="text-[10px] text-m3-primary font-bold">(Anda)</span>
+                      )}
+                      {isAdmin && isSelected && (
+                        <span className="text-[10px] text-m3-primary font-bold">(Dipilih)</span>
+                      )}
+                    </p>
+                    <p className="text-[11px] text-m3-on-surface-variant">
+                      {teacher.jam_per_minggu > 0 ? `${teacher.jam_per_minggu} JP/minggu` : 'Pengampu'}
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
+                      teacher.has_submitted
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                    }`}
+                  >
+                    {teacher.has_submitted ? 'Sudah Input' : 'Belum Input'}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
+          <p className="text-[11px] text-m3-on-surface-variant leading-relaxed">
+            {teamTeaching.is_complete
+              ? 'Seluruh guru pengampu telah menginput nilai. Nilai akhir rapor dihitung rata-rata setara (Opsi 1) dan seluruh TP telah digabungkan secara otomatis.'
+              : 'Sesuai aturan sekolah, nilai rapor terkunci hingga seluruh rekan guru pengampu selesai menginput nilai. Nilai dan capaian TP yang Anda simpan tersimpan aman dan tidak akan tertimpa.'}
+          </p>
         </div>
       )}
 

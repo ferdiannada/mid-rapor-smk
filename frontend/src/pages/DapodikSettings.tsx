@@ -31,6 +31,7 @@ import {
   DapodikSyncJobStatus,
 } from "../types";
 import { M3Card, M3Button, M3TextField, M3Dialog } from "../components/m3";
+import { GreetingCard } from "../components/common/GreetingCard";
 
 const SYNC_STAGES: { key: string; label: string }[] = [
   { key: "fetching", label: "Tarik Data" },
@@ -413,21 +414,11 @@ export const DapodikSettings: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* M3 Header Banner */}
-      <div className="rounded-[28px] bg-m3-primary-container text-m3-on-primary-container p-6 sm:p-8 shadow-m3-elevation-1 border border-m3-primary/10">
-        <div className="space-y-2 max-w-2xl">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-m3-surface/70 text-m3-on-surface text-xs font-semibold">
-            <Database className="w-3.5 h-3.5 text-m3-primary" />
-            <span>Integrasi Web Service Kemendikbudristek</span>
-          </div>
-          <h1 className="text-2xl sm:text-3xl font-black tracking-tight">
-            Koneksi & Sinkronisasi Dapodik
-          </h1>
-          <p className="text-xs sm:text-sm text-m3-on-primary-container/85 leading-relaxed">
-            Kelola profil koneksi Web Service Dapodik untuk komputer server atau IP client sekolah. Setiap komputer client diizinkan dengan token unik oleh aplikasi Dapodik sekolah.
-          </p>
-        </div>
-      </div>
+      <GreetingCard
+        badge="Integrasi Web Service Kemendikbudristek"
+        title="Koneksi & Sinkronisasi Dapodik"
+        description="Kelola profil koneksi Web Service Dapodik untuk komputer server atau IP client sekolah. Setiap komputer client diizinkan dengan token unik oleh aplikasi Dapodik sekolah."
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Column: Connection Selector & Form (7 cols) */}

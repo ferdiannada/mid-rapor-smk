@@ -15,7 +15,8 @@ import {
 import { masterService } from '../services/master.service';
 import { api } from '../services/api';
 import { TeacherItem, Rombel, Subject, TeachingAssignment, User } from '../types';
-import { M3Button, M3Card } from '../components/m3';
+import { M3Card } from '../components/m3';
+import { GreetingCard, GreetingCardButton } from '../components/common/GreetingCard';
 
 // Subcomponents & Modals
 import { TeachersTab } from './teacher/components/TeachersTab';
@@ -70,6 +71,10 @@ export const TeacherManagement: React.FC = () => {
   const [isAssignWaliOpen, setIsAssignWaliOpen] = useState(false);
   const [assignRombelId, setAssignRombelId] = useState('');
   const [assignGuruId, setAssignGuruId] = useState('');
+
+  const [isDeleteWaliOpen, setIsDeleteWaliOpen] = useState(false);
+  const [selectedRombelForWaliDelete, setSelectedRombelForWaliDelete] = useState<Rombel | null>(null);
+  const [selectedTeacherForWaliDelete, setSelectedTeacherForWaliDelete] = useState<User | TeacherItem | null>(null);
 
   const [isAddRombelOpen, setIsAddRombelOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -429,6 +434,33 @@ export const TeacherManagement: React.FC = () => {
     setIsAssignWaliOpen(true);
   };
 
+  const handleOpenRemoveWali = (rombel: Rombel, teacher?: TeacherItem) => {
+    setSelectedRombelForWaliDelete(rombel);
+    const assignedTeacher =
+      teacher || (rombel.wali_kelas_id ? teacherById.get(rombel.wali_kelas_id) : undefined) || rombel.wali_kelas;
+    setSelectedTeacherForWaliDelete(assignedTeacher || null);
+    setIsDeleteWaliOpen(true);
+  };
+
+  const handleConfirmRemoveWali = async () => {
+    if (!selectedRombelForWaliDelete) return;
+    setIsSubmitting(true);
+    try {
+      const res = await masterService.removeWaliKelas(selectedRombelForWaliDelete.id);
+      setIsDeleteWaliOpen(false);
+      setIsAssignWaliOpen(false);
+      showBanner('success', res.message || 'Penugasan wali kelas berhasil dibatalkan.');
+      setSelectedRombelForWaliDelete(null);
+      setSelectedTeacherForWaliDelete(null);
+      await refreshSlices(['rombels', 'teachers']);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal membatalkan penugasan wali kelas.';
+      showBanner('error', msg);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleSaveWali = async (rombelId: string, guruId: string) => {
     setIsSubmitting(true);
     try {
@@ -469,70 +501,56 @@ export const TeacherManagement: React.FC = () => {
 
   return (
     <div className="space-y-6 max-w-full pb-16">
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-              Manajemen Guru & PTK
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-100 text-blue-950 border border-blue-300">
-              Admin Master
-            </span>
+      <GreetingCard
+        badge="Admin Master • Kurikulum Merdeka"
+        title="Manajemen Guru & PTK"
+        description="Kelola data pendidik, hak akses akun, penugasan mengajar, dan penetapan wali kelas."
+        actions={
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <GreetingCardButton
+              variant="secondary"
+              onClick={() => {
+                api.clearCache();
+                void loadAllData(true);
+              }}
+              disabled={isRefreshing}
+              icon={<RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />}
+            >
+              Segarkan
+            </GreetingCardButton>
+
+            {activeTab === 'teachers' && (
+              <GreetingCardButton
+                variant="primary"
+                onClick={handleOpenAddTeacher}
+                icon={<UserPlus className="w-4 h-4" />}
+              >
+                Tambah Guru Manual
+              </GreetingCardButton>
+            )}
+
+            {activeTab === 'assignments' && (
+              <GreetingCardButton
+                variant="primary"
+                onClick={() => handleOpenAddAssignment()}
+                icon={<Plus className="w-4 h-4" />}
+              >
+                Tambah Penugasan Mengajar
+              </GreetingCardButton>
+            )}
+
+            {activeTab === 'rombels' && (
+              <GreetingCardButton
+                variant="primary"
+                onClick={handleOpenAddRombel}
+                icon={<Plus className="w-4 h-4" />}
+              >
+                Tambah Rombel Baru
+              </GreetingCardButton>
+            )}
           </div>
-          <p className="text-sm text-slate-500 mt-1">
-            Kelola data pendidik, hak akses akun, penugasan mengajar, dan penetapan wali kelas.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2.5">
-          <M3Button
-            variant="outlined"
-            size="sm"
-            onClick={() => {
-              api.clearCache();
-              void loadAllData(true);
-            }}
-            disabled={isRefreshing}
-            icon={<RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />}
-          >
-            Segarkan
-          </M3Button>
-
-          {activeTab === 'teachers' && (
-            <M3Button
-              variant="filled"
-              size="sm"
-              onClick={handleOpenAddTeacher}
-              icon={<UserPlus className="w-4 h-4" />}
-            >
-              Tambah Guru Manual
-            </M3Button>
-          )}
-
-          {activeTab === 'assignments' && (
-            <M3Button
-              variant="filled"
-              size="sm"
-              onClick={() => handleOpenAddAssignment()}
-              icon={<Plus className="w-4 h-4" />}
-            >
-              Tambah Penugasan Mengajar
-            </M3Button>
-          )}
-
-          {activeTab === 'rombels' && (
-            <M3Button
-              variant="filled"
-              size="sm"
-              onClick={handleOpenAddRombel}
-              icon={<Plus className="w-4 h-4" />}
-            >
-              Tambah Rombel Baru
-            </M3Button>
-          )}
-        </div>
-      </div>
+        }
+      />
 
       {/* Alert Banner */}
       {statusBanner && (
@@ -720,6 +738,7 @@ export const TeacherManagement: React.FC = () => {
           onResetPassword={handleOpenResetPassword}
           onDeactivateTeacher={handleOpenDeactivateTeacher}
           onAssignWali={handleOpenAssignWali}
+          onRemoveWali={handleOpenRemoveWali}
           onViewAssignments={(guruId) => {
             setActiveTab('assignments');
             handleOpenDetailModal(guruId);
@@ -745,6 +764,7 @@ export const TeacherManagement: React.FC = () => {
           teachers={teachers}
           isLoading={isLoading}
           onAssignWali={handleOpenAssignWali}
+          onRemoveWali={handleOpenRemoveWali}
         />
       )}
 
@@ -833,6 +853,32 @@ export const TeacherManagement: React.FC = () => {
         </DeleteConfirmModal>
       )}
 
+      {isDeleteWaliOpen && selectedRombelForWaliDelete && (
+        <DeleteConfirmModal
+          isOpen={isDeleteWaliOpen}
+          title="Batalkan Penugasan Wali Kelas"
+          confirmLabel="Ya, Batalkan Penugasan"
+          variant="warning"
+          isSubmitting={isSubmitting}
+          onClose={() => {
+            setIsDeleteWaliOpen(false);
+            setSelectedRombelForWaliDelete(null);
+            setSelectedTeacherForWaliDelete(null);
+          }}
+          onConfirm={handleConfirmRemoveWali}
+          warningMessage="Membatalkan penugasan wali kelas akan mencabut hak akses guru terkait terhadap pengisian catatan wali, presensi kehadiran, dan cetak rapor kelas ini. Data nilai dan absensi yang telah tersimpan tidak akan terhapus."
+        >
+          <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+            Apakah Anda yakin ingin membatalkan atau menghapus penugasan{' '}
+            <strong className="text-slate-900">
+              {selectedTeacherForWaliDelete?.name || selectedRombelForWaliDelete.wali_kelas?.name || 'guru terkait'}
+            </strong>{' '}
+            sebagai wali kelas untuk rombongan belajar{' '}
+            <strong className="text-slate-900">{selectedRombelForWaliDelete.name}</strong>?
+          </p>
+        </DeleteConfirmModal>
+      )}
+
       {isAssignWaliOpen && (
         <AssignWaliModal
           isOpen={isAssignWaliOpen}
@@ -843,6 +889,7 @@ export const TeacherManagement: React.FC = () => {
           isSubmitting={isSubmitting}
           onClose={() => setIsAssignWaliOpen(false)}
           onSubmit={handleSaveWali}
+          onDeleteWali={(rombel) => handleOpenRemoveWali(rombel)}
         />
       )}
 

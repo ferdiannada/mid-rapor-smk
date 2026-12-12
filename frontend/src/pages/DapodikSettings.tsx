@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   Database,
   Server,
@@ -22,13 +22,23 @@ import {
   Radio,
 } from "lucide-react";
 import { dapodikService } from "../services/dapodik.service";
+import { api, ApiError, isAbortError } from "../services/api";
 import {
   DapodikConfig,
   TestConnectionResult,
   SyncSummary,
   SyncOptions,
+  DapodikSyncJobStatus,
 } from "../types";
 import { M3Card, M3Button, M3TextField, M3Dialog } from "../components/m3";
+
+const SYNC_STAGES: { key: string; label: string }[] = [
+  { key: "fetching", label: "Tarik Data" },
+  { key: "gtk", label: "GTK" },
+  { key: "rombel", label: "Rombel" },
+  { key: "siswa", label: "Siswa" },
+  { key: "pembelajaran", label: "Pembelajaran" },
+];
 
 export const DapodikSettings: React.FC = () => {
   // Config state
@@ -71,28 +81,109 @@ export const DapodikSettings: React.FC = () => {
     dry_run: false,
   });
   const [isSyncing, setIsSyncing] = useState(false);
+  const [syncJob, setSyncJob] = useState<DapodikSyncJobStatus | null>(null);
   const [syncResult, setSyncResult] = useState<SyncSummary | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
-  const [showDetails, setShowDetails] = useState(true);
+  const [showDetails, setShowDetails] = useState(false);
+  const [visibleDetailCount, setVisibleDetailCount] = useState(50);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const stopSyncPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
+    }
+  }, []);
+
+  const pollSyncJob = useCallback(
+    (jobId?: string) => {
+      stopSyncPolling();
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+      let consecutiveErrors = 0;
+
+      const tick = async () => {
+        if (controller.signal.aborted) return;
+        try {
+          const res = await dapodikService.getSyncStatus(jobId, controller.signal);
+          if (controller.signal.aborted) return;
+          consecutiveErrors = 0;
+
+          const job = res.job;
+          setSyncJob(job);
+
+          if (job.status === "running") {
+            setIsSyncing(true);
+            pollTimerRef.current = window.setTimeout(tick, 1500);
+            return;
+          }
+
+          stopSyncPolling();
+          setIsSyncing(false);
+
+          if (job.status === "completed") {
+            setSyncResult(job.summary || null);
+            setShowDetails(false);
+            setVisibleDetailCount(50);
+            setSyncError(null);
+            if (!job.dry_run) {
+              api.clearCache();
+            }
+          } else if (job.status === "failed") {
+            setSyncResult(job.summary || null);
+            setShowDetails(false);
+            setVisibleDetailCount(50);
+            setSyncError(
+              job.error ||
+                job.message ||
+                "Sinkronisasi Dapodik gagal diselesaikan.",
+            );
+          }
+        } catch (err: unknown) {
+          if (isAbortError(err) || controller.signal.aborted) return;
+          consecutiveErrors += 1;
+          if (consecutiveErrors < 3) {
+            pollTimerRef.current = window.setTimeout(tick, 2000);
+            return;
+          }
+          stopSyncPolling();
+          setIsSyncing(false);
+          setSyncError(
+            err instanceof Error
+              ? err.message
+              : "Gagal memantau status sinkronisasi Dapodik.",
+          );
+        }
+      };
+
+      pollTimerRef.current = window.setTimeout(tick, 1000);
+    },
+    [stopSyncPolling],
+  );
 
   const loadAllData = useCallback(async () => {
     setIsLoadingConfig(true);
     try {
-      const [listRes, activeRes] = await Promise.all([
-        dapodikService.getAllConfigs().catch(() => ({ configs: [] })),
-        dapodikService
-          .getConfig()
-          .catch(() => ({ config: null as unknown as DapodikConfig })),
-      ]);
-
+      const listRes = await dapodikService.getAllConfigs().catch(() => ({ configs: [] as DapodikConfig[] }));
       const configs = listRes.configs || [];
       setConfigsList(configs);
 
-      const currentActive =
-        activeRes.config ||
-        configs.find((c) => c.is_active) ||
-        configs[0] ||
-        null;
+      let currentActive: DapodikConfig | null =
+        configs.find((c) => c.is_active) || configs[0] || null;
+
+      // Only fall back to runtime env config endpoint when DB has no saved configs
+      if (!currentActive) {
+        const activeRes = await dapodikService
+          .getConfig()
+          .catch(() => ({ config: null as unknown as DapodikConfig }));
+        currentActive = activeRes.config || null;
+      }
+
       setActiveConfig(currentActive);
 
       if (currentActive) {
@@ -110,10 +201,31 @@ export const DapodikSettings: React.FC = () => {
     }
   }, []);
 
-  // Load configs on mount
+  // Load configs on mount & auto-attach if a background sync job is already running
   useEffect(() => {
     loadAllData();
-  }, [loadAllData]);
+
+    const mountController = new AbortController();
+    dapodikService
+      .getSyncStatus(undefined, mountController.signal)
+      .then((res) => {
+        if (mountController.signal.aborted) return;
+        if (res.job?.status === "running") {
+          setIsSyncing(true);
+          setSyncJob(res.job);
+          setSyncError(null);
+          pollSyncJob(res.job.job_id);
+        }
+      })
+      .catch(() => {
+        // Ignore initial status probe errors (e.g., offline or aborted)
+      });
+
+    return () => {
+      mountController.abort();
+      stopSyncPolling();
+    };
+  }, [loadAllData, pollSyncJob, stopSyncPolling]);
 
   const handleSwitchConnection = async (selectedId: string) => {
     if (!selectedId) return;
@@ -262,17 +374,39 @@ export const DapodikSettings: React.FC = () => {
   };
 
   const handleSync = async () => {
+    if (isSyncing) return;
     setIsSyncing(true);
     setSyncResult(null);
+    setShowDetails(false);
+    setVisibleDetailCount(50);
     setSyncError(null);
+    setSyncJob(null);
     try {
       const res = await dapodikService.sync(syncOptions);
-      setSyncResult(res);
-    } catch (err: any) {
+      if ("job_id" in res && res.job) {
+        setSyncJob(res.job);
+        pollSyncJob(res.job_id);
+      } else {
+        setSyncResult(res as SyncSummary);
+        setIsSyncing(false);
+        if (!syncOptions.dry_run) {
+          api.clearCache();
+        }
+      }
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.status === 409) {
+        const conflictJob = (err.data as { job?: DapodikSyncJobStatus } | undefined)?.job;
+        if (conflictJob && conflictJob.status === "running") {
+          setSyncJob(conflictJob);
+          pollSyncJob(conflictJob.job_id);
+          return;
+        }
+      }
       setSyncError(
-        err.message || "Terjadi kesalahan saat melakukan sinkronisasi Dapodik",
+        err instanceof Error
+          ? err.message
+          : "Terjadi kesalahan saat melakukan sinkronisasi Dapodik",
       );
-    } finally {
       setIsSyncing(false);
     }
   };
@@ -809,6 +943,53 @@ export const DapodikSettings: React.FC = () => {
             >
               {isSyncing ? "Sedang Menyelaraskan Data..." : "Mulai Sinkronisasi Sekarang"}
             </M3Button>
+
+            {/* Live Background Sync Stage Progress */}
+            {isSyncing && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="p-4 rounded-2xl bg-m3-primary-container/50 border border-m3-primary/20 space-y-3"
+              >
+                <div className="flex items-center gap-2.5 text-xs font-semibold text-m3-on-surface">
+                  <Loader2 className="w-4 h-4 animate-spin text-m3-primary shrink-0" />
+                  <span>
+                    {syncJob?.message ||
+                      "Menarik data dari Web Service Dapodik di latar belakang..."}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {SYNC_STAGES.map((st) => {
+                    const isCurrent = syncJob?.stage === st.key;
+                    const currentIdx = SYNC_STAGES.findIndex(
+                      (item) => item.key === syncJob?.stage,
+                    );
+                    const stageIdx = SYNC_STAGES.findIndex(
+                      (item) => item.key === st.key,
+                    );
+                    const isDone =
+                      syncJob?.stage === "finalizing" ||
+                      syncJob?.stage === "done" ||
+                      (currentIdx > stageIdx && currentIdx !== -1);
+
+                    return (
+                      <span
+                        key={st.key}
+                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold transition-colors ${
+                          isCurrent
+                            ? "bg-m3-primary text-m3-on-primary"
+                            : isDone
+                            ? "bg-emerald-100 text-emerald-800"
+                            : "bg-m3-surface text-m3-on-surface-variant"
+                        }`}
+                      >
+                        {st.label}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </M3Card>
 
           {/* Sync Error Alert */}
@@ -830,9 +1011,15 @@ export const DapodikSettings: React.FC = () => {
             <M3Card variant="elevated" className="p-6 space-y-4 animate-in fade-in">
               <div className="flex items-center justify-between pb-3 border-b border-m3-outline-variant/20">
                 <div className="flex items-center gap-2">
-                  <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                  {syncResult.status === "partial" ? (
+                    <AlertTriangle className="w-5 h-5 text-amber-600" />
+                  ) : (
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                  )}
                   <span className="text-sm font-bold text-m3-on-surface">
-                    Ringkasan Hasil
+                    {syncResult.status === "partial"
+                      ? "Ringkasan Hasil (Sebagian)"
+                      : "Ringkasan Hasil"}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
@@ -946,13 +1133,24 @@ export const DapodikSettings: React.FC = () => {
                   </button>
 
                   {showDetails && (
-                    <div className="max-h-48 overflow-y-auto space-y-1.5 p-3 rounded-2xl bg-m3-surface-container text-[11px] text-m3-on-surface-variant">
-                      {syncResult.details.map((detail, idx) => (
+                    <div className="max-h-56 overflow-y-auto space-y-1.5 p-3 rounded-2xl bg-m3-surface-container text-[11px] text-m3-on-surface-variant">
+                      {syncResult.details.slice(0, visibleDetailCount).map((detail, idx) => (
                         <div key={idx} className="flex items-start gap-1.5">
                           <span className="text-m3-primary font-bold">•</span>
                           <span>{detail}</span>
                         </div>
                       ))}
+                      {syncResult.details.length > visibleDetailCount && (
+                        <div className="pt-2 flex justify-center">
+                          <button
+                            type="button"
+                            onClick={() => setVisibleDetailCount((prev) => prev + 50)}
+                            className="px-3 py-1.5 rounded-full text-[11px] font-semibold bg-m3-surface text-m3-primary border border-m3-outline-variant/40 hover:bg-m3-primary-container/40 transition-colors cursor-pointer"
+                          >
+                            Tampilkan 50 lainnya (sisa {syncResult.details.length - visibleDetailCount})
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

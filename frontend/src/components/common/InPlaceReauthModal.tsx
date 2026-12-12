@@ -44,10 +44,10 @@ export const InPlaceReauthModal: React.FC = () => {
       setIsOpen(false);
       setPassword('');
 
-      // Lanjutkan proses sinkronisasi antrean yang tertunda
+      // Requeue RETRY_AUTH items and flush immediately after renewing JWT
       setTimeout(() => {
-        outboxWorker.flushQueue();
-      }, 500);
+        void outboxWorker.resumeAfterReauth();
+      }, 200);
     } catch (err: any) {
       setError(err.message || 'Kata sandi salah. Silakan coba lagi.');
     } finally {
@@ -57,7 +57,7 @@ export const InPlaceReauthModal: React.FC = () => {
 
   const handleLogout = () => {
     setIsOpen(false);
-    logout();
+    void logout();
   };
 
   return (

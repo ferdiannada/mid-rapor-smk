@@ -39,6 +39,7 @@ services:
       dockerfile: Dockerfile
     container_name: rapor_backend
     restart: unless-stopped
+    shm_size: '512m'
     environment:
       APP_ENV: production
       APP_PORT: 8080

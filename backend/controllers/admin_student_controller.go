@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -8,8 +9,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/services"
+	"rapor-smk-backend/utils"
 )
 
 // -------------------------------------------------------------
@@ -36,7 +41,7 @@ func (ctrl *AdminMasterController) CreateStudent(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	// Pastikan rombel ada
 	var rombel models.Rombel
@@ -72,9 +77,7 @@ func (ctrl *AdminMasterController) CreateStudent(c *gin.Context) {
 		return
 	}
 
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "master:rombels", "dashboard:stats").Err()
-	}
+	utils.InvalidateStudentCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -101,46 +104,47 @@ func (ctrl *AdminMasterController) UpdateStudent(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
-	var student models.Student
-	if err := db.First(&student, "id = ?", studentID).Error; err != nil {
+	updates := map[string]interface{}{
+		"is_manual_override": true,
+		"updated_at":         time.Now(),
+	}
+	if strings.TrimSpace(input.Name) != "" {
+		updates["name"] = strings.TrimSpace(input.Name)
+	}
+	if input.Nisn != "" {
+		updates["nisn"] = strings.TrimSpace(input.Nisn)
+	}
+	if input.Nis != "" {
+		updates["nis"] = strings.TrimSpace(input.Nis)
+	}
+	if input.JenisKelamin != "" {
+		updates["jenis_kelamin"] = input.JenisKelamin
+	}
+	if input.TempatLahir != "" {
+		updates["tempat_lahir"] = strings.TrimSpace(input.TempatLahir)
+	}
+	if input.TanggalLahir != "" {
+		updates["tanggal_lahir"] = strings.TrimSpace(input.TanggalLahir)
+	}
+	if input.IsActive != nil {
+		updates["is_active"] = *input.IsActive
+	}
+
+	db := config.DB.WithContext(c.Request.Context())
+	res := db.Model(&models.Student{}).Where("id = ?", studentID).Updates(updates)
+	if res.Error != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan perubahan siswa: " + res.Error.Error()})
+		return
+	}
+	if res.RowsAffected == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Peserta didik tidak ditemukan"})
 		return
 	}
 
-	if strings.TrimSpace(input.Name) != "" {
-		student.Name = strings.TrimSpace(input.Name)
-	}
-	if input.Nisn != "" {
-		student.Nisn = strings.TrimSpace(input.Nisn)
-	}
-	if input.Nis != "" {
-		student.Nis = strings.TrimSpace(input.Nis)
-	}
-	if input.JenisKelamin != "" {
-		student.JenisKelamin = input.JenisKelamin
-	}
-	if input.TempatLahir != "" {
-		student.TempatLahir = strings.TrimSpace(input.TempatLahir)
-	}
-	if input.TanggalLahir != "" {
-		student.TanggalLahir = strings.TrimSpace(input.TanggalLahir)
-	}
-	if input.IsActive != nil {
-		student.IsActive = *input.IsActive
-	}
+	var student models.Student
+	_ = db.First(&student, "id = ?", studentID).Error
 
-	student.IsManualOverride = true
-	student.UpdatedAt = time.Now()
-
-	if err := db.Save(&student).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan perubahan siswa: " + err.Error()})
-		return
-	}
-
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "master:rombels", "dashboard:stats").Err()
-	}
+	utils.InvalidateStudentCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -161,30 +165,90 @@ func (ctrl *AdminMasterController) TransferStudentRombel(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	var student models.Student
-	if err := db.First(&student, "id = ?", studentID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Peserta didik tidak ditemukan"})
-		return
-	}
-
 	var targetRombel models.Rombel
-	if err := db.First(&targetRombel, "id = ?", input.TargetRombelID).Error; err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Rombel tujuan tidak ditemukan"})
-		return
-	}
+	var activeSemID string
 
-	student.RombelID = input.TargetRombelID
-	student.IsManualOverride = true
-	student.UpdatedAt = time.Now()
+	errNotFoundStudent := errors.New("student_not_found")
+	errNotFoundRombel := errors.New("rombel_not_found")
 
-	if err := db.Save(&student).Error; err != nil {
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&student, "id = ?", studentID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFoundStudent
+			}
+			return err
+		}
+
+		if err := tx.First(&targetRombel, "id = ?", input.TargetRombelID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFoundRombel
+			}
+			return err
+		}
+
+		now := time.Now()
+		if err := tx.Model(&models.Student{}).Where("id = ?", studentID).Updates(map[string]interface{}{
+			"rombel_id":          input.TargetRombelID,
+			"is_manual_override": true,
+			"updated_at":         now,
+		}).Error; err != nil {
+			return err
+		}
+		student.RombelID = input.TargetRombelID
+		student.IsManualOverride = true
+		student.UpdatedAt = now
+
+		// Keep active-semester assessments aligned with the student's new rombel
+		// so batch grade/attendance/wali-note upserts and report exports stay consistent.
+		if sem, semErr := services.ResolveSemester(tx, ""); semErr == nil && sem != nil {
+			activeSemID = sem.ID
+			if err := tx.Model(&models.Grade{}).
+				Where("student_id = ? AND semester_id = ?", studentID, sem.ID).
+				Updates(map[string]interface{}{"rombel_id": input.TargetRombelID, "updated_at": now}).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&models.Attendance{}).
+				Where("student_id = ? AND semester_id = ?", studentID, sem.ID).
+				Updates(map[string]interface{}{"rombel_id": input.TargetRombelID, "updated_at": now}).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&models.WaliKelasNote{}).
+				Where("student_id = ? AND semester_id = ?", studentID, sem.ID).
+				Updates(map[string]interface{}{"rombel_id": input.TargetRombelID, "updated_at": now}).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&models.Extracurricular{}).
+				Where("student_id = ? AND semester_id = ?", studentID, sem.ID).
+				Updates(map[string]interface{}{"rombel_id": input.TargetRombelID, "updated_at": now}).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&models.PklGrade{}).
+				Where("student_id = ? AND semester_id = ?", studentID, sem.ID).
+				Updates(map[string]interface{}{"rombel_id": input.TargetRombelID, "updated_at": now}).Error; err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errNotFoundStudent) {
+			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Peserta didik tidak ditemukan"})
+			return
+		}
+		if errors.Is(err, errNotFoundRombel) {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Rombel tujuan tidak ditemukan"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal memindahkan rombel siswa: " + err.Error()})
 		return
 	}
 
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "master:rombels", "dashboard:stats").Err()
+	utils.InvalidateStudentCaches()
+	if activeSemID != "" {
+		utils.InvalidateGradeCaches(activeSemID)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -198,27 +262,25 @@ func (ctrl *AdminMasterController) TransferStudentRombel(c *gin.Context) {
 func (ctrl *AdminMasterController) DeleteStudent(c *gin.Context) {
 	studentID := c.Param("id")
 	force := c.Query("force") == "true"
-	db := config.DB
-
-	var student models.Student
-	if err := db.First(&student, "id = ?", studentID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Peserta didik tidak ditemukan"})
-		return
-	}
+	db := config.DB.WithContext(c.Request.Context())
 
 	if !force {
-		// Soft delete: toggle is_active = false
-		student.IsActive = false
-		student.IsManualOverride = true
-		student.UpdatedAt = time.Now()
-		if err := db.Save(&student).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menonaktifkan siswa: " + err.Error()})
+		// Soft delete: targeted update prevents overwriting concurrent edits or resurrecting deleted rows
+		res := db.Model(&models.Student{}).Where("id = ?", studentID).Updates(map[string]interface{}{
+			"is_active":          false,
+			"is_manual_override": true,
+			"updated_at":         time.Now(),
+		})
+		if res.Error != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menonaktifkan siswa: " + res.Error.Error()})
+			return
+		}
+		if res.RowsAffected == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Peserta didik tidak ditemukan"})
 			return
 		}
 
-		if config.RDB != nil {
-			_ = config.RDB.Del(config.RedisCtx, "master:rombels", "dashboard:stats").Err()
-		}
+		utils.InvalidateStudentCaches()
 
 		c.JSON(http.StatusOK, gin.H{
 			"status":  "success",
@@ -227,25 +289,54 @@ func (ctrl *AdminMasterController) DeleteStudent(c *gin.Context) {
 		return
 	}
 
-	// Hard delete verification
-	var gradeCount int64
-	db.Model(&models.Grade{}).Where("student_id = ?", studentID).Count(&gradeCount)
-	if gradeCount > 0 {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"status":  "error",
-			"message": "Peserta didik sudah memiliki riwayat nilai rapor. Penghapusan permanen ditolak demi keamanan data integritas rapor.",
-		})
-		return
-	}
+	// Hard delete inside transaction with row lock on student so concurrent grade saves cannot be silently cascaded
+	errNotFound := errors.New("student_not_found")
+	errHasGrades := errors.New("student_has_grades")
 
-	if err := db.Delete(&student).Error; err != nil {
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var student models.Student
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&student, "id = ?", studentID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound
+			}
+			return err
+		}
+
+		var hasGrade int
+		if err := tx.Raw("SELECT 1 FROM grades WHERE student_id = ? LIMIT 1", studentID).Scan(&hasGrade).Error; err != nil {
+			return err
+		}
+		if hasGrade == 1 {
+			return errHasGrades
+		}
+
+		var hasPklGrade int
+		if err := tx.Raw("SELECT 1 FROM pkl_grades WHERE student_id = ? LIMIT 1", studentID).Scan(&hasPklGrade).Error; err != nil {
+			return err
+		}
+		if hasPklGrade == 1 {
+			return errHasGrades
+		}
+
+		return tx.Delete(&models.Student{}, "id = ?", studentID).Error
+	})
+	if err != nil {
+		if errors.Is(err, errNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Peserta didik tidak ditemukan"})
+			return
+		}
+		if errors.Is(err, errHasGrades) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": "Peserta didik sudah memiliki riwayat nilai rapor. Penghapusan permanen ditolak demi keamanan data integritas rapor.",
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menghapus siswa permanen: " + err.Error()})
 		return
 	}
 
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "master:rombels", "dashboard:stats").Err()
-	}
+	utils.InvalidateStudentCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",

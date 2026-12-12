@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   BookOpen,
   Plus,
@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { masterService } from '../services/master.service';
+import { isAbortError } from '../services/api';
 import { Subject, LearningObjective, SubjectGroupSummary } from '../types';
 import { M3Button, M3Card, M3Chip, M3TextField, M3Dialog } from '../components/m3';
 
@@ -83,6 +84,15 @@ export const SubjectList: React.FC = () => {
   // Delete TP Dialog state
   const [tpToDelete, setTpToDelete] = useState<LearningObjective | null>(null);
   const [isDeletingTp, setIsDeletingTp] = useState(false);
+
+  const tpFetchIdRef = useRef<number>(0);
+  const tpAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      tpAbortRef.current?.abort();
+    };
+  }, []);
 
   const loadSubjects = useCallback(async () => {
     setIsLoading(true);
@@ -218,21 +228,32 @@ export const SubjectList: React.FC = () => {
   // -------------------------------------------------------------
 
   const handleOpenTPModal = async (subject: Subject) => {
+    tpAbortRef.current?.abort();
+    const controller = new AbortController();
+    tpAbortRef.current = controller;
+    const fetchId = ++tpFetchIdRef.current;
+
     setSelectedSubject(subject);
     setEditingTpId(null);
     setKodeTp(`TP-${(subject.learning_objective_count || 0) + 1}.1`);
     setDeskripsi('');
     setUrutan((subject.learning_objective_count || 0) + 1);
     setTpMessage(null);
+    setTps([]);
 
     setIsLoadingTps(true);
     try {
-      const res = await masterService.getLearningObjectives(subject.id);
+      const res = await masterService.getLearningObjectives(subject.id, undefined, undefined, controller.signal);
+      if (controller.signal.aborted || tpFetchIdRef.current !== fetchId) return;
       setTps(res.learning_objectives || []);
     } catch (err: any) {
-      console.error(err);
+      if (!isAbortError(err) && tpFetchIdRef.current === fetchId) {
+        console.error(err);
+      }
     } finally {
-      setIsLoadingTps(false);
+      if (tpFetchIdRef.current === fetchId) {
+        setIsLoadingTps(false);
+      }
     }
   };
 
@@ -756,7 +777,10 @@ export const SubjectList: React.FC = () => {
       {/* 4. Dialog TP (Learning Objectives) */}
       <M3Dialog
         isOpen={!!selectedSubject}
-        onClose={() => setSelectedSubject(null)}
+        onClose={() => {
+          tpAbortRef.current?.abort();
+          setSelectedSubject(null);
+        }}
         title={`Tujuan Pembelajaran: ${selectedSubject?.nama || ''}`}
         maxWidth="max-w-2xl"
       >

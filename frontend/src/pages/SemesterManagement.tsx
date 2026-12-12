@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Calendar,
   Plus,
@@ -19,6 +19,7 @@ export const SemesterManagement: React.FC = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [isActivating, setIsActivating] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState<string | null>(null);
+  const semesterMutationLockRef = useRef<boolean>(false);
   const [semesterToDelete, setSemesterToDelete] = useState<Semester | null>(null);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -48,6 +49,8 @@ export const SemesterManagement: React.FC = () => {
   }, [loadSemesters]);
 
   const handleActivate = async (id: string) => {
+    if (semesterMutationLockRef.current || isActivating !== null || isDeleting !== null) return;
+    semesterMutationLockRef.current = true;
     setIsActivating(id);
     setMessage(null);
     try {
@@ -57,12 +60,14 @@ export const SemesterManagement: React.FC = () => {
     } catch (err: any) {
       setMessage({ type: 'error', text: err.message || 'Gagal mengaktifkan semester' });
     } finally {
+      semesterMutationLockRef.current = false;
       setIsActivating(null);
     }
   };
 
   const confirmDelete = async () => {
-    if (!semesterToDelete) return;
+    if (!semesterToDelete || semesterMutationLockRef.current || isActivating !== null || isDeleting !== null) return;
+    semesterMutationLockRef.current = true;
     setIsDeleting(semesterToDelete.id);
     setMessage(null);
     try {
@@ -73,6 +78,7 @@ export const SemesterManagement: React.FC = () => {
     } catch (err: any) {
       setMessage({ type: 'error', text: err.message || 'Gagal menghapus semester' });
     } finally {
+      semesterMutationLockRef.current = false;
       setIsDeleting(null);
     }
   };
@@ -222,7 +228,7 @@ export const SemesterManagement: React.FC = () => {
                           <M3Button
                             variant="tonal"
                             size="sm"
-                            disabled={isActivating === s.id}
+                            disabled={isActivating !== null || isDeleting !== null}
                             onClick={() => handleActivate(s.id)}
                             icon={isActivating === s.id ? <Loader2 className="w-3 h-3 animate-spin" /> : undefined}
                           >
@@ -233,9 +239,9 @@ export const SemesterManagement: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => setSemesterToDelete(s)}
-                            disabled={isDeleting === s.id}
+                            disabled={isActivating !== null || isDeleting !== null}
                             aria-label={`Hapus semester ${s.tahun_ajaran}`}
-                            className="p-2 text-m3-error hover:bg-m3-error-container/40 rounded-full transition cursor-pointer min-h-[36px] min-w-[36px] flex items-center justify-center"
+                            className="p-2 text-m3-error hover:bg-m3-error-container/40 disabled:opacity-40 disabled:cursor-not-allowed rounded-full transition cursor-pointer min-h-[36px] min-w-[36px] flex items-center justify-center"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>
@@ -353,7 +359,7 @@ export const SemesterManagement: React.FC = () => {
             </M3Button>
             <M3Button
               variant="danger"
-              disabled={Boolean(isDeleting)}
+              disabled={isActivating !== null || isDeleting !== null}
               onClick={confirmDelete}
               icon={isDeleting ? <Loader2 className="w-4 h-4 animate-spin" /> : undefined}
             >

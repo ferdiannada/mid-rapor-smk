@@ -46,12 +46,12 @@ export const SearchableRombelMultiSelect: React.FC<SearchableRombelMultiSelectPr
 
   // Filtered rombels based on search query and tingkat
   const filteredList = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
     return availableRombels.filter((r) => {
       if (selectedTingkat !== 'all' && r.tingkat !== selectedTingkat) {
         return false;
       }
-      if (!searchQuery.trim()) return true;
-      const q = searchQuery.toLowerCase().trim();
+      if (!q) return true;
       const matchName = r.name.toLowerCase().includes(q);
       const matchTingkat = `tingkat ${r.tingkat}`.includes(q) || `kelas ${r.tingkat}`.includes(q);
       const matchWali = r.wali_kelas?.name?.toLowerCase().includes(q) ?? false;
@@ -59,20 +59,22 @@ export const SearchableRombelMultiSelect: React.FC<SearchableRombelMultiSelectPr
     });
   }, [availableRombels, searchQuery, selectedTingkat]);
 
-  // Map of selected objects
+  const selectedIdSet = useMemo(() => new Set(selectedRombelIds), [selectedRombelIds]);
+
+  // Map of selected objects (O(N) via Set)
   const selectedRombelsMap = useMemo(() => {
     const map = new Map<string, Rombel>();
     availableRombels.forEach((r) => {
-      if (selectedRombelIds.includes(r.id)) {
+      if (selectedIdSet.has(r.id)) {
         map.set(r.id, r);
       }
     });
     return map;
-  }, [availableRombels, selectedRombelIds]);
+  }, [availableRombels, selectedIdSet]);
 
   const handleToggleRombel = (rombelId: string) => {
     if (disabled) return;
-    if (selectedRombelIds.includes(rombelId)) {
+    if (selectedIdSet.has(rombelId)) {
       onSelectionChange(selectedRombelIds.filter((idVal) => idVal !== rombelId));
     } else {
       onSelectionChange([...selectedRombelIds, rombelId]);
@@ -103,8 +105,10 @@ export const SearchableRombelMultiSelect: React.FC<SearchableRombelMultiSelectPr
     onSelectionChange(selectedRombelIds.filter((idVal) => idVal !== rombelId));
   };
 
-  const isAllFilteredSelected =
-    filteredList.length > 0 && filteredList.every((r) => selectedRombelIds.includes(r.id));
+  const isAllFilteredSelected = useMemo(
+    () => filteredList.length > 0 && filteredList.every((r) => selectedIdSet.has(r.id)),
+    [filteredList, selectedIdSet]
+  );
 
   return (
     <div className={`space-y-2 ${className}`}>
@@ -246,7 +250,7 @@ export const SearchableRombelMultiSelect: React.FC<SearchableRombelMultiSelectPr
             </div>
           ) : (
             filteredList.map((rombel) => {
-              const isSelected = selectedRombelIds.includes(rombel.id);
+              const isSelected = selectedIdSet.has(rombel.id);
               return (
                 <div
                   key={rombel.id}

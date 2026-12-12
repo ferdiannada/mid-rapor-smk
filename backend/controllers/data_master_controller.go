@@ -1,13 +1,16 @@
 package controllers
 
 import (
-	"encoding/json"
+	"context"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/services"
+	"rapor-smk-backend/utils"
 )
 
 type DataMasterController struct{}
@@ -17,24 +20,40 @@ func NewDataMasterController() *DataMasterController {
 }
 
 func (ctrl *DataMasterController) GetRombels(c *gin.Context) {
-	// Try Redis cache first
-	if config.RDB != nil {
-		if cached, err := config.RDB.Get(config.RedisCtx, "master:rombels").Result(); err == nil {
-			var rombels []models.Rombel
-			if json.Unmarshal([]byte(cached), &rombels) == nil {
-				c.JSON(http.StatusOK, gin.H{
-					"status":  "success",
-					"rombels": rombels,
-					"cached":  true,
-				})
-				return
-			}
+	rombels, cached, err := utils.CacheGetOrLoadCtx(c.Request.Context(), utils.CacheKeyRombels, 10*time.Minute, func(ctx context.Context) ([]models.Rombel, error) {
+		loadDB := config.DB.WithContext(ctx)
+		var list []models.Rombel
+		if err := loadDB.Preload("WaliKelas", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, name, email, nip_nik, role")
+		}).Order("tingkat ASC, name ASC").Find(&list).Error; err != nil {
+			return nil, err
 		}
-	}
 
-	db := config.DB
-	var rombels []models.Rombel
-	if err := db.Preload("WaliKelas").Order("tingkat ASC, name ASC").Find(&rombels).Error; err != nil {
+		// Compute active student count per rombel via bulk GROUP BY (errors are never cached)
+		type RombelCount struct {
+			RombelID string `gorm:"column:rombel_id"`
+			Count    int64  `gorm:"column:count"`
+		}
+		var counts []RombelCount
+		if err := loadDB.Model(&models.Student{}).
+			Select("rombel_id, count(*) as count").
+			Where("is_active = ?", true).
+			Group("rombel_id").
+			Scan(&counts).Error; err != nil {
+			return nil, err
+		}
+
+		countMap := make(map[string]int64, len(counts))
+		for _, rc := range counts {
+			countMap[rc.RombelID] = rc.Count
+		}
+
+		for i := range list {
+			list[i].StudentCount = countMap[list[i].ID]
+		}
+		return list, nil
+	})
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
 			"message": "Gagal mengambil data rombel",
@@ -42,42 +61,19 @@ func (ctrl *DataMasterController) GetRombels(c *gin.Context) {
 		return
 	}
 
-	// Compute student count per rombel via bulk GROUP BY (eliminates N+1 query)
-	type RombelCount struct {
-		RombelID string `gorm:"column:rombel_id"`
-		Count    int64  `gorm:"column:count"`
-	}
-	var counts []RombelCount
-	db.Model(&models.Student{}).
-		Select("rombel_id, count(*) as count").
-		Group("rombel_id").
-		Scan(&counts)
-
-	countMap := make(map[string]int64, len(counts))
-	for _, c := range counts {
-		countMap[c.RombelID] = c.Count
-	}
-
-	for i := range rombels {
-		rombels[i].StudentCount = countMap[rombels[i].ID]
-	}
-
-	// Cache in Redis for 10 minutes
-	if config.RDB != nil {
-		if data, err := json.Marshal(rombels); err == nil {
-			_ = config.RDB.Set(config.RedisCtx, "master:rombels", string(data), 10*time.Minute).Err()
-		}
-	}
-
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"status":  "success",
 		"rombels": rombels,
-	})
+	}
+	if cached {
+		resp["cached"] = true
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (ctrl *DataMasterController) GetRombelStudents(c *gin.Context) {
 	rombelID := c.Param("id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	var students []models.Student
 	query := db.Where("rombel_id = ?", rombelID)
@@ -93,7 +89,9 @@ func (ctrl *DataMasterController) GetRombelStudents(c *gin.Context) {
 	}
 
 	var rombel models.Rombel
-	_ = db.Preload("WaliKelas").First(&rombel, "id = ?", rombelID)
+	_ = db.Preload("WaliKelas", func(tx *gorm.DB) *gorm.DB {
+		return tx.Select("id, name, email, nip_nik, role")
+	}).First(&rombel, "id = ?", rombelID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":   "success",
@@ -109,9 +107,9 @@ type SubjectWithTPCount struct {
 }
 
 func (ctrl *DataMasterController) GetSubjects(c *gin.Context) {
-	db := config.DB
-	var subjects []models.Subject
-	if err := db.Order("kelompok ASC, urutan ASC, nama ASC").Find(&subjects).Error; err != nil {
+	db := config.DB.WithContext(c.Request.Context())
+	subjects, err := services.GetCachedMasterSubjects(db)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
 			"message": "Gagal mengambil data mata pelajaran",
@@ -134,7 +132,13 @@ func (ctrl *DataMasterController) GetSubjects(c *gin.Context) {
 		tpQuery = tpQuery.Where("guru_id = ?", userID)
 	}
 
-	tpQuery.Group("subject_id").Scan(&tpCounts)
+	if err := tpQuery.Group("subject_id").Scan(&tpCounts).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"status":  "error",
+			"message": "Gagal menghitung tujuan pembelajaran",
+		})
+		return
+	}
 
 	tpCountMap := make(map[string]int64, len(tpCounts))
 	for _, tc := range tpCounts {
@@ -154,9 +158,29 @@ func (ctrl *DataMasterController) GetSubjects(c *gin.Context) {
 }
 
 func (ctrl *DataMasterController) GetTeachingAssignments(c *gin.Context) {
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
+	pag := utils.ParsePagination(c)
+
+	query := db.Model(&models.TeachingAssignment{})
+	var total int64
+	if pag.Enabled {
+		if err := query.Count(&total).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"status":  "error",
+				"message": "Gagal menghitung data penugasan mengajar",
+			})
+			return
+		}
+		query = query.Limit(pag.Limit).Offset(pag.Offset)
+	}
+
 	var assignments []models.TeachingAssignment
-	if err := db.Preload("Guru").Preload("Subject").Preload("Rombel").Order("created_at DESC").Find(&assignments).Error; err != nil {
+	if err := query.
+		Preload("Guru", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name, email, nip_nik, role") }).
+		Preload("Subject").
+		Preload("Rombel").
+		Order("created_at DESC").
+		Find(&assignments).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
 			"message": "Gagal mengambil data penugasan mengajar",
@@ -164,10 +188,14 @@ func (ctrl *DataMasterController) GetTeachingAssignments(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"status":      "success",
 		"assignments": assignments,
-	})
+	}
+	if pag.Enabled {
+		resp["pagination"] = utils.BuildPaginationMeta(pag, total)
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (ctrl *DataMasterController) GetMyTeachingAssignments(c *gin.Context) {
@@ -178,7 +206,7 @@ func (ctrl *DataMasterController) GetMyTeachingAssignments(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	var assignments []models.TeachingAssignment
 	if err := db.Where("guru_id = ?", userIDStr).Preload("Subject").Preload("Rombel").Order("created_at DESC").Find(&assignments).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{

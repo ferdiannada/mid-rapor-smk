@@ -18,13 +18,16 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
 import { gradeService } from '../services/grade.service';
+import { isAbortError, isRetryableOfflineError } from '../services/api';
 import { useOfflineSync } from '../hooks/useOfflineSync';
 import {
   saveDraft,
   getDraft,
   deleteDraft,
+  deleteDraftIfOlderOrEqual,
   enqueueOutbox,
   outboxWorker,
+  saveMasterCache,
   getMasterCache,
 } from '../services/offline';
 import {
@@ -36,6 +39,181 @@ import {
 } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+
+interface AttendanceStudentRowProps {
+  student: AttendanceItem;
+  index: number;
+  onChange: (studentId: string, field: 'sakit' | 'izin' | 'tanpa_keterangan', valStr: string) => void;
+  onIncrement: (studentId: string, field: 'sakit' | 'izin' | 'tanpa_keterangan') => void;
+}
+
+const AttendanceStudentRow: React.FC<AttendanceStudentRowProps> = React.memo(
+  ({ student: st, index: idx, onChange, onIncrement }) => (
+    <tr className="hover:bg-m3-surface-container/30 transition-colors">
+      <td className="py-3.5 px-3 text-center text-m3-outline font-medium">{idx + 1}</td>
+      <td className="py-3.5 px-4 font-bold text-m3-on-surface truncate">{st.student_name}</td>
+      <td className="py-3.5 px-3 text-m3-on-surface-variant font-mono text-[11px]">
+        {st.nisn || '-'}
+      </td>
+
+      {/* Sakit */}
+      <td className="py-2.5 px-3 text-center border-l border-m3-outline-variant/20">
+        <div className="flex items-center justify-center gap-1.5">
+          <input
+            type="number"
+            min="0"
+            value={st.sakit}
+            onChange={(e) => onChange(st.student_id, 'sakit', e.target.value)}
+            className="w-14 px-2 py-1.5 text-center font-bold text-xs rounded-xl border border-m3-outline bg-m3-surface text-m3-on-surface focus:outline-none focus:border-m3-primary min-h-[36px]"
+          />
+          <button
+            type="button"
+            onClick={() => onIncrement(st.student_id, 'sakit')}
+            className="w-8 h-8 rounded-full bg-blue-100 hover:bg-blue-200 text-blue-900 font-bold text-xs flex items-center justify-center cursor-pointer"
+            title="Tambah 1"
+            aria-label={`Tambah sakit ${st.student_name}`}
+          >
+            +
+          </button>
+        </div>
+      </td>
+
+      {/* Izin */}
+      <td className="py-2.5 px-3 text-center border-l border-m3-outline-variant/20">
+        <div className="flex items-center justify-center gap-1.5">
+          <input
+            type="number"
+            min="0"
+            value={st.izin}
+            onChange={(e) => onChange(st.student_id, 'izin', e.target.value)}
+            className="w-14 px-2 py-1.5 text-center font-bold text-xs rounded-xl border border-m3-outline bg-m3-surface text-m3-on-surface focus:outline-none focus:border-m3-primary min-h-[36px]"
+          />
+          <button
+            type="button"
+            onClick={() => onIncrement(st.student_id, 'izin')}
+            className="w-8 h-8 rounded-full bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-xs flex items-center justify-center cursor-pointer"
+            title="Tambah 1"
+            aria-label={`Tambah izin ${st.student_name}`}
+          >
+            +
+          </button>
+        </div>
+      </td>
+
+      {/* Tanpa Keterangan */}
+      <td className="py-2.5 px-3 text-center border-l border-m3-outline-variant/20">
+        <div className="flex items-center justify-center gap-1.5">
+          <input
+            type="number"
+            min="0"
+            value={st.tanpa_keterangan}
+            onChange={(e) => onChange(st.student_id, 'tanpa_keterangan', e.target.value)}
+            className="w-14 px-2 py-1.5 text-center font-bold text-xs rounded-xl border border-m3-outline bg-m3-surface text-m3-on-surface focus:outline-none focus:border-m3-primary min-h-[36px]"
+          />
+          <button
+            type="button"
+            onClick={() => onIncrement(st.student_id, 'tanpa_keterangan')}
+            className="w-8 h-8 rounded-full bg-rose-100 hover:bg-rose-200 text-rose-900 font-bold text-xs flex items-center justify-center cursor-pointer"
+            title="Tambah 1"
+            aria-label={`Tambah alpa ${st.student_name}`}
+          >
+            +
+          </button>
+        </div>
+      </td>
+
+      {/* Total */}
+      <td className="py-3.5 px-3 text-center border-l border-m3-outline-variant/20 bg-m3-surface-container/20 font-bold">
+        <span
+          className={`inline-block px-2.5 py-0.5 rounded-full text-xs ${
+            st.total > 5
+              ? 'bg-rose-100 text-rose-950 font-black border border-rose-300'
+              : st.total > 0
+              ? 'bg-m3-surface-variant text-m3-on-surface-variant'
+              : 'text-m3-outline'
+          }`}
+        >
+          {st.total} hari
+        </span>
+      </td>
+    </tr>
+  )
+);
+AttendanceStudentRow.displayName = 'AttendanceStudentRow';
+
+interface WaliNoteStudentRowProps {
+  student: WaliNoteItem;
+  index: number;
+  onNoteChange: (studentId: string, text: string) => void;
+  onApplyTemplate: (studentId: string, template: string) => void;
+}
+
+const WaliNoteStudentRow: React.FC<WaliNoteStudentRowProps> = React.memo(
+  ({ student: st, index: idx, onNoteChange, onApplyTemplate }) => (
+    <tr className="hover:bg-m3-surface-container/30 transition-colors">
+      <td className="py-3.5 px-3 text-center text-m3-outline font-medium">{idx + 1}</td>
+      <td className="py-3.5 px-4">
+        <p className="font-bold text-m3-on-surface truncate">{st.student_name}</p>
+        <p className="text-[10px] text-m3-outline font-mono">NISN: {st.nisn || '-'}</p>
+      </td>
+
+      <td className="py-3.5 px-4 border-l border-m3-outline-variant/20 space-y-2">
+        <textarea
+          rows={2}
+          value={st.catatan}
+          onChange={(e) => onNoteChange(st.student_id, e.target.value)}
+          placeholder="Tuliskan catatan perkembangan belajar siswa selama tengah semester..."
+          className="w-full px-3.5 py-2 text-xs leading-relaxed rounded-xl border border-m3-outline bg-m3-surface focus:outline-none focus:border-m3-primary focus:ring-1 focus:ring-m3-primary text-m3-on-surface"
+        />
+
+        {/* Quick Templates */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[10px] text-m3-outline font-semibold flex items-center gap-1">
+            <FileText className="w-3 h-3 text-amber-600" /> Template:
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              onApplyTemplate(
+                st.student_id,
+                'Pertahankan prestasi belajarmu, tetap rajin dan terus tingkatkan keaktifan serta rasa ingin tahu di kelas.'
+              )
+            }
+            className="px-2.5 py-1 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-950 text-[10px] font-semibold border border-emerald-300 transition-colors cursor-pointer"
+          >
+            Prestasi Baik
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onApplyTemplate(
+                st.student_id,
+                'Tingkatkan kedisiplinan, ketertiban dalam kehadiran, serta keaktifan menyelesaikan tugas praktikum kejuruan.'
+              )
+            }
+            className="px-2.5 py-1 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-950 text-[10px] font-semibold border border-blue-300 transition-colors cursor-pointer"
+          >
+            Tingkatkan Disiplin
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onApplyTemplate(
+                st.student_id,
+                'Perlu pendampingan lebih lanjut dalam memahami materi kejuruan dan lebih proaktif berdiskusi dengan guru maupun teman.'
+              )
+            }
+            className="px-2.5 py-1 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-950 text-[10px] font-semibold border border-amber-300 transition-colors cursor-pointer"
+          >
+            Perlu Bimbingan
+          </button>
+        </div>
+      </td>
+    </tr>
+  )
+);
+WaliNoteStudentRow.displayName = 'WaliNoteStudentRow';
 
 export const Attendance: React.FC = () => {
   const { user } = useAuth();
@@ -57,6 +235,7 @@ export const Attendance: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 200);
 
   // Tab 1: Attendance state & offline drafts
   const [attendances, setAttendances] = useState<AttendanceItem[]>([]);
@@ -67,6 +246,8 @@ export const Attendance: React.FC = () => {
     savedAt: number;
   } | null>(null);
   const isEditingAttendanceRef = useRef<boolean>(false);
+  const attendanceEditVersionRef = useRef<number>(0);
+  const attendanceAutosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Tab 2: Wali notes state & offline drafts
   const [notes, setNotes] = useState<WaliNoteItem[]>([]);
@@ -77,6 +258,39 @@ export const Attendance: React.FC = () => {
     savedAt: number;
   } | null>(null);
   const isEditingNotesRef = useRef<boolean>(false);
+  const notesEditVersionRef = useRef<number>(0);
+  const notesAutosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Active selection & request cancellation refs
+  const activeRombelRef = useRef<string>('');
+  const activeTabFetchIdRef = useRef<number>(0);
+  const tabAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    activeRombelRef.current = selectedRombelId;
+  }, [selectedRombelId]);
+
+  const cancelPendingAttendanceAutosave = useCallback(() => {
+    if (attendanceAutosaveTimerRef.current !== null) {
+      clearTimeout(attendanceAutosaveTimerRef.current);
+      attendanceAutosaveTimerRef.current = null;
+    }
+  }, []);
+
+  const cancelPendingNotesAutosave = useCallback(() => {
+    if (notesAutosaveTimerRef.current !== null) {
+      clearTimeout(notesAutosaveTimerRef.current);
+      notesAutosaveTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      tabAbortRef.current?.abort();
+      cancelPendingAttendanceAutosave();
+      cancelPendingNotesAutosave();
+    };
+  }, [cancelPendingAttendanceAutosave, cancelPendingNotesAutosave]);
 
   // Tab 3: Extracurricular state
   const [extracurriculars, setExtracurriculars] = useState<ExtracurricularItem[]>([]);
@@ -95,26 +309,47 @@ export const Attendance: React.FC = () => {
       return;
     }
 
-    const timer = setTimeout(async () => {
-      const draftKey = `attendance:${selectedRombelId}:all`;
+    const rombelId = selectedRombelId;
+    const versionAtSchedule = attendanceEditVersionRef.current;
+
+    cancelPendingAttendanceAutosave();
+    attendanceAutosaveTimerRef.current = setTimeout(async () => {
+      attendanceAutosaveTimerRef.current = null;
+      if (
+        !isEditingAttendanceRef.current ||
+        activeRombelRef.current !== rombelId ||
+        attendanceEditVersionRef.current !== versionAtSchedule
+      ) {
+        return;
+      }
+
+      const draftKey = `attendance:${rombelId}:all`;
+      const savedAt = Date.now();
       await saveDraft(
         draftKey,
         'attendance',
         {
           attendances,
-          savedAt: Date.now(),
+          savedAt,
         },
         {
-          rombelId: selectedRombelId,
+          rombelId,
           teacherId: user?.id,
         }
       );
-      setLastAttendanceDraftSavedAt(new Date());
-      setHasUnsavedAttendanceDraft(true);
+
+      if (
+        activeRombelRef.current === rombelId &&
+        attendanceEditVersionRef.current === versionAtSchedule &&
+        isEditingAttendanceRef.current
+      ) {
+        setLastAttendanceDraftSavedAt(new Date(savedAt));
+        setHasUnsavedAttendanceDraft(true);
+      }
     }, 500);
 
-    return () => clearTimeout(timer);
-  }, [attendances, selectedRombelId, user?.id]);
+    return cancelPendingAttendanceAutosave;
+  }, [attendances, selectedRombelId, user?.id, cancelPendingAttendanceAutosave]);
 
   // Debounced auto-save catatan wali ke IndexedDB (500ms)
   useEffect(() => {
@@ -122,39 +357,64 @@ export const Attendance: React.FC = () => {
       return;
     }
 
-    const timer = setTimeout(async () => {
-      const draftKey = `notes:${selectedRombelId}:all`;
+    const rombelId = selectedRombelId;
+    const versionAtSchedule = notesEditVersionRef.current;
+
+    cancelPendingNotesAutosave();
+    notesAutosaveTimerRef.current = setTimeout(async () => {
+      notesAutosaveTimerRef.current = null;
+      if (
+        !isEditingNotesRef.current ||
+        activeRombelRef.current !== rombelId ||
+        notesEditVersionRef.current !== versionAtSchedule
+      ) {
+        return;
+      }
+
+      const draftKey = `notes:${rombelId}:all`;
+      const savedAt = Date.now();
       await saveDraft(
         draftKey,
         'notes',
         {
           notes,
-          savedAt: Date.now(),
+          savedAt,
         },
         {
-          rombelId: selectedRombelId,
+          rombelId,
           teacherId: user?.id,
         }
       );
-      setLastNotesDraftSavedAt(new Date());
-      setHasUnsavedNotesDraft(true);
+
+      if (
+        activeRombelRef.current === rombelId &&
+        notesEditVersionRef.current === versionAtSchedule &&
+        isEditingNotesRef.current
+      ) {
+        setLastNotesDraftSavedAt(new Date(savedAt));
+        setHasUnsavedNotesDraft(true);
+      }
     }, 500);
 
-    return () => clearTimeout(timer);
-  }, [notes, selectedRombelId, user?.id]);
+    return cancelPendingNotesAutosave;
+  }, [notes, selectedRombelId, user?.id, cancelPendingNotesAutosave]);
 
   // Fetch rombels on mount with offline cache fallback
   useEffect(() => {
+    const controller = new AbortController();
     const fetchRombels = async () => {
       try {
         setLoading(true);
         let list: Rombel[] = [];
         try {
-          const res = await masterService.getRombels();
+          const res = await masterService.getRombels(controller.signal);
+          if (controller.signal.aborted) return;
           list = (res.rombels || []).filter((r: Rombel) => (r.student_count || 0) > 0);
           saveDraft('cache:rombels', 'attendance', list);
         } catch (fetchErr) {
+          if (isAbortError(fetchErr) || controller.signal.aborted) return;
           const cached = (await getMasterCache<Rombel[]>('rombels')) || (await getDraft<Rombel[]>('cache:rombels'));
+          if (controller.signal.aborted) return;
           if (cached && cached.length > 0) {
             list = cached;
           } else {
@@ -162,26 +422,39 @@ export const Attendance: React.FC = () => {
           }
         }
 
+        if (controller.signal.aborted) return;
         setRombels(list);
 
         if (isWaliKelas && user?.wali_kelas_rombel?.id) {
           setSelectedRombelId(user.wali_kelas_rombel.id);
         } else if (list.length > 0) {
-          setSelectedRombelId(list[0].id);
+          setSelectedRombelId((prev) => (prev && list.some((r) => r.id === prev) ? prev : list[0].id));
         }
       } catch (err: any) {
-        setError(err.message || 'Gagal memuat rombongan belajar');
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          setError(err.message || 'Gagal memuat rombongan belajar');
+        }
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     };
 
     fetchRombels();
-  }, [isWaliKelas, user]);
+    return () => controller.abort();
+  }, [isWaliKelas, user?.id, user?.wali_kelas_rombel?.id]);
 
   // Fetch data depending on active tab & selected rombel with offline draft detection
   const fetchTabData = useCallback(async () => {
     if (!selectedRombelId) return;
+
+    tabAbortRef.current?.abort();
+    const controller = new AbortController();
+    tabAbortRef.current = controller;
+    const fetchId = ++activeTabFetchIdRef.current;
+
+    const isStale = () => controller.signal.aborted || activeTabFetchIdRef.current !== fetchId;
 
     try {
       setLoading(true);
@@ -189,15 +462,20 @@ export const Attendance: React.FC = () => {
 
       if (activeTab === 'attendance') {
         const draftKey = `attendance:${selectedRombelId}:all`;
+        cancelPendingAttendanceAutosave();
         isEditingAttendanceRef.current = false;
         const localDraft = await getDraft<{
           attendances: AttendanceItem[];
           savedAt: number;
         }>(draftKey);
+        if (isStale()) return;
 
         try {
-          const res = await gradeService.getAttendance(selectedRombelId);
-          setAttendances(res.attendances || []);
+          const res = await gradeService.getAttendance(selectedRombelId, undefined, controller.signal);
+          if (isStale()) return;
+          const attList = res.attendances || [];
+          setAttendances(attList);
+          void saveMasterCache(`attendance:${selectedRombelId}`, attList);
 
           if (localDraft && localDraft.attendances && localDraft.attendances.length > 0) {
             setAttendanceDraftFound(localDraft);
@@ -206,6 +484,8 @@ export const Attendance: React.FC = () => {
           }
           setHasUnsavedAttendanceDraft(false);
         } catch (fetchErr: any) {
+          if (isAbortError(fetchErr) || isStale()) return;
+
           if (localDraft && localDraft.attendances && localDraft.attendances.length > 0) {
             setAttendances(localDraft.attendances);
             setHasUnsavedAttendanceDraft(true);
@@ -217,16 +497,16 @@ export const Attendance: React.FC = () => {
             return;
           }
 
-          // Coba pulihkan dari master_cache jika ada
           const cachedAtt = await getMasterCache<AttendanceItem[]>(`attendance:${selectedRombelId}`);
+          if (isStale()) return;
           if (cachedAtt && cachedAtt.length > 0) {
             setAttendances(cachedAtt);
             setSuccessMessage('Mode Offline: Memuat data presensi dari cache lokal komputer Anda.');
             return;
           }
 
-          // Fallback kedua: Menggunakan daftar siswa tersimpan di IndexedDB
           const cachedStudents = await getMasterCache<Student[]>(`students:${selectedRombelId}`);
+          if (isStale()) return;
           if (cachedStudents && cachedStudents.length > 0) {
             setAttendances(
               cachedStudents.map((st) => ({
@@ -248,15 +528,20 @@ export const Attendance: React.FC = () => {
         }
       } else if (activeTab === 'notes') {
         const draftKey = `notes:${selectedRombelId}:all`;
+        cancelPendingNotesAutosave();
         isEditingNotesRef.current = false;
         const localDraft = await getDraft<{
           notes: WaliNoteItem[];
           savedAt: number;
         }>(draftKey);
+        if (isStale()) return;
 
         try {
-          const res = await gradeService.getWaliNotes(selectedRombelId);
-          setNotes(res.notes || []);
+          const res = await gradeService.getWaliNotes(selectedRombelId, undefined, controller.signal);
+          if (isStale()) return;
+          const notesList = res.notes || [];
+          setNotes(notesList);
+          void saveMasterCache(`notes:${selectedRombelId}`, notesList);
 
           if (localDraft && localDraft.notes && localDraft.notes.length > 0) {
             setNotesDraftFound(localDraft);
@@ -265,6 +550,8 @@ export const Attendance: React.FC = () => {
           }
           setHasUnsavedNotesDraft(false);
         } catch (fetchErr: any) {
+          if (isAbortError(fetchErr) || isStale()) return;
+
           if (localDraft && localDraft.notes && localDraft.notes.length > 0) {
             setNotes(localDraft.notes);
             setHasUnsavedNotesDraft(true);
@@ -277,6 +564,7 @@ export const Attendance: React.FC = () => {
           }
 
           const cachedNotes = await getMasterCache<WaliNoteItem[]>(`notes:${selectedRombelId}`);
+          if (isStale()) return;
           if (cachedNotes && cachedNotes.length > 0) {
             setNotes(cachedNotes);
             setSuccessMessage('Mode Offline: Memuat catatan wali kelas dari cache lokal komputer Anda.');
@@ -284,6 +572,7 @@ export const Attendance: React.FC = () => {
           }
 
           const cachedStudents = await getMasterCache<Student[]>(`students:${selectedRombelId}`);
+          if (isStale()) return;
           if (cachedStudents && cachedStudents.length > 0) {
             setNotes(
               cachedStudents.map((st) => ({
@@ -301,54 +590,72 @@ export const Attendance: React.FC = () => {
           throw fetchErr;
         }
       } else if (activeTab === 'extracurricular') {
-        const res = await gradeService.getExtracurriculars(selectedRombelId);
+        const res = await gradeService.getExtracurriculars(selectedRombelId, undefined, controller.signal);
+        if (isStale()) return;
         setExtracurriculars(res.extracurriculars || []);
       }
     } catch (err: any) {
-      setError(err.message || 'Gagal memuat data');
+      if (!isAbortError(err) && !isStale()) {
+        setError(err.message || 'Gagal memuat data');
+      }
     } finally {
-      setLoading(false);
+      if (activeTabFetchIdRef.current === fetchId) {
+        setLoading(false);
+      }
     }
-  }, [selectedRombelId, activeTab]);
+  }, [selectedRombelId, activeTab, cancelPendingAttendanceAutosave, cancelPendingNotesAutosave]);
 
   useEffect(() => {
     fetchTabData();
   }, [fetchTabData]);
 
-  // Attendance handlers
-  const handleAttendanceChange = (studentId: string, field: 'sakit' | 'izin' | 'tanpa_keterangan', valStr: string) => {
-    isEditingAttendanceRef.current = true;
-    let val = parseInt(valStr, 10);
-    if (isNaN(val) || val < 0) val = 0;
+  // Attendance handlers (memoized so React.memo rows skip unchanged students)
+  const handleAttendanceChange = useCallback(
+    (studentId: string, field: 'sakit' | 'izin' | 'tanpa_keterangan', valStr: string) => {
+      isEditingAttendanceRef.current = true;
+      attendanceEditVersionRef.current += 1;
+      let val = parseInt(valStr, 10);
+      if (isNaN(val) || val < 0) val = 0;
 
-    setAttendances((prev) =>
-      prev.map((item) => {
-        if (item.student_id !== studentId) return item;
-        const updated = { ...item, [field]: val };
-        updated.total = updated.sakit + updated.izin + updated.tanpa_keterangan;
-        return updated;
-      })
-    );
-  };
+      setAttendances((prev) =>
+        prev.map((item) => {
+          if (item.student_id !== studentId) return item;
+          const updated = { ...item, [field]: val };
+          updated.total = updated.sakit + updated.izin + updated.tanpa_keterangan;
+          return updated;
+        })
+      );
+    },
+    []
+  );
 
-  const handleIncrementAttendance = (studentId: string, field: 'sakit' | 'izin' | 'tanpa_keterangan') => {
-    isEditingAttendanceRef.current = true;
-    setAttendances((prev) =>
-      prev.map((item) => {
-        if (item.student_id !== studentId) return item;
-        const updated = { ...item, [field]: item[field] + 1 };
-        updated.total = updated.sakit + updated.izin + updated.tanpa_keterangan;
-        return updated;
-      })
-    );
-  };
+  const handleIncrementAttendance = useCallback(
+    (studentId: string, field: 'sakit' | 'izin' | 'tanpa_keterangan') => {
+      isEditingAttendanceRef.current = true;
+      attendanceEditVersionRef.current += 1;
+      setAttendances((prev) =>
+        prev.map((item) => {
+          if (item.student_id !== studentId) return item;
+          const updated = { ...item, [field]: item[field] + 1 };
+          updated.total = updated.sakit + updated.izin + updated.tanpa_keterangan;
+          return updated;
+        })
+      );
+    },
+    []
+  );
 
   const handleSaveAttendance = async () => {
     if (!selectedRombelId || attendances.length === 0) return;
 
-    const draftKey = `attendance:${selectedRombelId}:all`;
+    const targetRombelId = selectedRombelId;
+    const draftKey = `attendance:${targetRombelId}:all`;
+    const saveVersion = attendanceEditVersionRef.current;
+    const saveStartedAt = Date.now();
+    cancelPendingAttendanceAutosave();
+
     const payload = {
-      rombel_id: selectedRombelId,
+      rombel_id: targetRombelId,
       attendances: attendances.map((a) => ({
         student_id: a.student_id,
         sakit: a.sakit,
@@ -363,12 +670,12 @@ export const Attendance: React.FC = () => {
       setSuccessMessage(null);
 
       if (!isOnline) {
-        // Mode Offline: Simpan langsung ke Outbox
         await enqueueOutbox({
           action: 'SAVE_ATTENDANCE',
           endpoint: '/attendance/batch',
           method: 'POST',
           payload,
+          draftKey,
         });
 
         await saveDraft(
@@ -379,34 +686,41 @@ export const Attendance: React.FC = () => {
             savedAt: Date.now(),
           },
           {
-            rombelId: selectedRombelId,
+            rombelId: targetRombelId,
             teacherId: user?.id,
           }
         );
 
-        setHasUnsavedAttendanceDraft(false);
-        setAttendanceDraftFound(null);
-        isEditingAttendanceRef.current = false;
+        if (activeRombelRef.current === targetRombelId && attendanceEditVersionRef.current === saveVersion) {
+          setHasUnsavedAttendanceDraft(false);
+          setAttendanceDraftFound(null);
+          isEditingAttendanceRef.current = false;
+        }
         setSuccessMessage(`Data presensi ${attendances.length} siswa berhasil disimpan ke komputer lokal (Offline). Nilai akan otomatis dikirim saat terhubung kembali.`);
-        outboxWorker.notifyQueueChanged();
+        void outboxWorker.notifyQueueChanged();
         return;
       }
 
-      // Mode Online: Coba simpan ke server
       try {
         await gradeService.batchSaveAttendance(
-          selectedRombelId,
+          targetRombelId,
           payload.attendances
         );
         setSuccessMessage('Presensi kehadiran siswa berhasil disimpan!');
         setTimeout(() => setSuccessMessage(null), 4000);
 
-        await deleteDraft(draftKey);
-        setHasUnsavedAttendanceDraft(false);
-        setAttendanceDraftFound(null);
-        isEditingAttendanceRef.current = false;
-        fetchTabData();
+        await deleteDraftIfOlderOrEqual(draftKey, saveStartedAt);
+        if (activeRombelRef.current === targetRombelId && attendanceEditVersionRef.current === saveVersion) {
+          setHasUnsavedAttendanceDraft(false);
+          setAttendanceDraftFound(null);
+          isEditingAttendanceRef.current = false;
+          fetchTabData();
+        }
       } catch (serverErr: any) {
+        if (!isRetryableOfflineError(serverErr)) {
+          throw serverErr;
+        }
+
         console.warn('Gagal simpan presensi ke server, beralih ke antrean offline:', serverErr);
 
         await enqueueOutbox({
@@ -414,26 +728,31 @@ export const Attendance: React.FC = () => {
           endpoint: '/attendance/batch',
           method: 'POST',
           payload,
+          draftKey,
         });
 
-        await saveDraft(
-          draftKey,
-          'attendance',
-          {
-            attendances,
-            savedAt: Date.now(),
-          },
-          {
-            rombelId: selectedRombelId,
-            teacherId: user?.id,
-          }
-        );
+        if (attendanceEditVersionRef.current === saveVersion) {
+          await saveDraft(
+            draftKey,
+            'attendance',
+            {
+              attendances,
+              savedAt: Date.now(),
+            },
+            {
+              rombelId: targetRombelId,
+              teacherId: user?.id,
+            }
+          );
+        }
 
-        setHasUnsavedAttendanceDraft(false);
-        setAttendanceDraftFound(null);
-        isEditingAttendanceRef.current = false;
+        if (activeRombelRef.current === targetRombelId && attendanceEditVersionRef.current === saveVersion) {
+          setHasUnsavedAttendanceDraft(false);
+          setAttendanceDraftFound(null);
+          isEditingAttendanceRef.current = false;
+        }
         setSuccessMessage('Koneksi server terganggu saat mengirim. Data presensi telah diamankan ke antrean offline komputer Anda dan akan otomatis disinkronkan.');
-        outboxWorker.notifyQueueChanged();
+        void outboxWorker.notifyQueueChanged();
       }
     } catch (err: any) {
       setError(err.message || 'Gagal menyimpan presensi');
@@ -442,27 +761,34 @@ export const Attendance: React.FC = () => {
     }
   };
 
-  // Notes handlers
-  const handleNoteChange = (studentId: string, text: string) => {
+  // Notes handlers (memoized so React.memo rows skip unchanged students)
+  const handleNoteChange = useCallback((studentId: string, text: string) => {
     isEditingNotesRef.current = true;
+    notesEditVersionRef.current += 1;
     setNotes((prev) =>
       prev.map((n) => (n.student_id === studentId ? { ...n, catatan: text } : n))
     );
-  };
+  }, []);
 
-  const handleApplyNoteTemplate = (studentId: string, template: string) => {
+  const handleApplyNoteTemplate = useCallback((studentId: string, template: string) => {
     isEditingNotesRef.current = true;
+    notesEditVersionRef.current += 1;
     setNotes((prev) =>
       prev.map((n) => (n.student_id === studentId ? { ...n, catatan: template } : n))
     );
-  };
+  }, []);
 
   const handleSaveNotes = async () => {
     if (!selectedRombelId || notes.length === 0) return;
 
-    const draftKey = `notes:${selectedRombelId}:all`;
+    const targetRombelId = selectedRombelId;
+    const draftKey = `notes:${targetRombelId}:all`;
+    const saveVersion = notesEditVersionRef.current;
+    const saveStartedAt = Date.now();
+    cancelPendingNotesAutosave();
+
     const payload = {
-      rombel_id: selectedRombelId,
+      rombel_id: targetRombelId,
       notes: notes.map((n) => ({
         student_id: n.student_id,
         catatan: n.catatan,
@@ -475,12 +801,12 @@ export const Attendance: React.FC = () => {
       setSuccessMessage(null);
 
       if (!isOnline) {
-        // Mode Offline: Simpan langsung ke Outbox
         await enqueueOutbox({
           action: 'SAVE_WALI_NOTES',
           endpoint: '/wali-notes/batch',
           method: 'POST',
           payload,
+          draftKey,
         });
 
         await saveDraft(
@@ -491,34 +817,41 @@ export const Attendance: React.FC = () => {
             savedAt: Date.now(),
           },
           {
-            rombelId: selectedRombelId,
+            rombelId: targetRombelId,
             teacherId: user?.id,
           }
         );
 
-        setHasUnsavedNotesDraft(false);
-        setNotesDraftFound(null);
-        isEditingNotesRef.current = false;
+        if (activeRombelRef.current === targetRombelId && notesEditVersionRef.current === saveVersion) {
+          setHasUnsavedNotesDraft(false);
+          setNotesDraftFound(null);
+          isEditingNotesRef.current = false;
+        }
         setSuccessMessage(`Catatan wali kelas ${notes.length} siswa berhasil disimpan ke komputer lokal (Offline). Nilai akan otomatis dikirim saat terhubung kembali.`);
-        outboxWorker.notifyQueueChanged();
+        void outboxWorker.notifyQueueChanged();
         return;
       }
 
-      // Mode Online: Coba simpan ke server
       try {
         await gradeService.batchSaveWaliNotes(
-          selectedRombelId,
+          targetRombelId,
           payload.notes
         );
         setSuccessMessage('Catatan perkembangan siswa berhasil disimpan!');
         setTimeout(() => setSuccessMessage(null), 4000);
 
-        await deleteDraft(draftKey);
-        setHasUnsavedNotesDraft(false);
-        setNotesDraftFound(null);
-        isEditingNotesRef.current = false;
-        fetchTabData();
+        await deleteDraftIfOlderOrEqual(draftKey, saveStartedAt);
+        if (activeRombelRef.current === targetRombelId && notesEditVersionRef.current === saveVersion) {
+          setHasUnsavedNotesDraft(false);
+          setNotesDraftFound(null);
+          isEditingNotesRef.current = false;
+          fetchTabData();
+        }
       } catch (serverErr: any) {
+        if (!isRetryableOfflineError(serverErr)) {
+          throw serverErr;
+        }
+
         console.warn('Gagal simpan catatan ke server, beralih ke antrean offline:', serverErr);
 
         await enqueueOutbox({
@@ -526,26 +859,31 @@ export const Attendance: React.FC = () => {
           endpoint: '/wali-notes/batch',
           method: 'POST',
           payload,
+          draftKey,
         });
 
-        await saveDraft(
-          draftKey,
-          'notes',
-          {
-            notes,
-            savedAt: Date.now(),
-          },
-          {
-            rombelId: selectedRombelId,
-            teacherId: user?.id,
-          }
-        );
+        if (notesEditVersionRef.current === saveVersion) {
+          await saveDraft(
+            draftKey,
+            'notes',
+            {
+              notes,
+              savedAt: Date.now(),
+            },
+            {
+              rombelId: targetRombelId,
+              teacherId: user?.id,
+            }
+          );
+        }
 
-        setHasUnsavedNotesDraft(false);
-        setNotesDraftFound(null);
-        isEditingNotesRef.current = false;
+        if (activeRombelRef.current === targetRombelId && notesEditVersionRef.current === saveVersion) {
+          setHasUnsavedNotesDraft(false);
+          setNotesDraftFound(null);
+          isEditingNotesRef.current = false;
+        }
         setSuccessMessage('Koneksi server terganggu saat mengirim. Catatan wali telah diamankan ke antrean offline komputer Anda dan akan otomatis disinkronkan.');
-        outboxWorker.notifyQueueChanged();
+        void outboxWorker.notifyQueueChanged();
       }
     } catch (err: any) {
       setError(err.message || 'Gagal menyimpan catatan');
@@ -604,22 +942,22 @@ export const Attendance: React.FC = () => {
     }
   };
 
-  // Filtered students for quick search
+  // Filtered students for debounced quick search
   const filteredAttendances = useMemo(() => {
-    if (!searchQuery.trim()) return attendances;
-    const q = searchQuery.toLowerCase();
+    if (!debouncedSearchQuery.trim()) return attendances;
+    const q = debouncedSearchQuery.toLowerCase();
     return attendances.filter(
       (a) => a.student_name.toLowerCase().includes(q) || a.nisn?.includes(q)
     );
-  }, [attendances, searchQuery]);
+  }, [attendances, debouncedSearchQuery]);
 
   const filteredNotes = useMemo(() => {
-    if (!searchQuery.trim()) return notes;
-    const q = searchQuery.toLowerCase();
+    if (!debouncedSearchQuery.trim()) return notes;
+    const q = debouncedSearchQuery.toLowerCase();
     return notes.filter(
       (n) => n.student_name.toLowerCase().includes(q) || n.nisn?.includes(q)
     );
-  }, [notes, searchQuery]);
+  }, [notes, debouncedSearchQuery]);
 
   if (!isWaliKelas) {
     return (
@@ -748,6 +1086,7 @@ export const Attendance: React.FC = () => {
               type="button"
               onClick={() => {
                 isEditingAttendanceRef.current = true;
+                attendanceEditVersionRef.current += 1;
                 setAttendances(attendanceDraftFound.attendances);
                 setHasUnsavedAttendanceDraft(true);
                 setLastAttendanceDraftSavedAt(new Date(attendanceDraftFound.savedAt));
@@ -794,6 +1133,7 @@ export const Attendance: React.FC = () => {
               type="button"
               onClick={() => {
                 isEditingNotesRef.current = true;
+                notesEditVersionRef.current += 1;
                 setNotes(notesDraftFound.notes);
                 setHasUnsavedNotesDraft(true);
                 setLastNotesDraftSavedAt(new Date(notesDraftFound.savedAt));
@@ -862,6 +1202,10 @@ export const Attendance: React.FC = () => {
               rombels={user?.wali_kelas_rombel ? rombels.filter((r) => r.id === user.wali_kelas_rombel?.id) : rombels}
               selectedRombelId={selectedRombelId}
               onSelect={(id) => {
+                cancelPendingAttendanceAutosave();
+                cancelPendingNotesAutosave();
+                attendanceEditVersionRef.current += 1;
+                notesEditVersionRef.current += 1;
                 isEditingAttendanceRef.current = false;
                 isEditingNotesRef.current = false;
                 setAttendanceDraftFound(null);
@@ -984,94 +1328,13 @@ export const Attendance: React.FC = () => {
                   </tr>
                 ) : (
                   filteredAttendances.map((st, idx) => (
-                    <tr key={st.student_id} className="hover:bg-m3-surface-container/30 transition-colors">
-                      <td className="py-3.5 px-3 text-center text-m3-outline font-medium">{idx + 1}</td>
-                      <td className="py-3.5 px-4 font-bold text-m3-on-surface truncate">
-                        {st.student_name}
-                      </td>
-                      <td className="py-3.5 px-3 text-m3-on-surface-variant font-mono text-[11px]">{st.nisn || '-'}</td>
-
-                      {/* Sakit */}
-                      <td className="py-2.5 px-3 text-center border-l border-m3-outline-variant/20">
-                        <div className="flex items-center justify-center gap-1.5">
-                          <input
-                            type="number"
-                            min="0"
-                            value={st.sakit}
-                            onChange={(e) => handleAttendanceChange(st.student_id, 'sakit', e.target.value)}
-                            className="w-14 px-2 py-1.5 text-center font-bold text-xs rounded-xl border border-m3-outline bg-m3-surface text-m3-on-surface focus:outline-none focus:border-m3-primary min-h-[36px]"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleIncrementAttendance(st.student_id, 'sakit')}
-                            className="w-8 h-8 rounded-full bg-blue-100 hover:bg-blue-200 text-blue-900 font-bold text-xs flex items-center justify-center cursor-pointer"
-                            title="Tambah 1"
-                            aria-label={`Tambah sakit ${st.student_name}`}
-                          >
-                            +
-                          </button>
-                        </div>
-                      </td>
-
-                      {/* Izin */}
-                      <td className="py-2.5 px-3 text-center border-l border-m3-outline-variant/20">
-                        <div className="flex items-center justify-center gap-1.5">
-                          <input
-                            type="number"
-                            min="0"
-                            value={st.izin}
-                            onChange={(e) => handleAttendanceChange(st.student_id, 'izin', e.target.value)}
-                            className="w-14 px-2 py-1.5 text-center font-bold text-xs rounded-xl border border-m3-outline bg-m3-surface text-m3-on-surface focus:outline-none focus:border-m3-primary min-h-[36px]"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleIncrementAttendance(st.student_id, 'izin')}
-                            className="w-8 h-8 rounded-full bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold text-xs flex items-center justify-center cursor-pointer"
-                            title="Tambah 1"
-                            aria-label={`Tambah izin ${st.student_name}`}
-                          >
-                            +
-                          </button>
-                        </div>
-                      </td>
-
-                      {/* Tanpa Keterangan */}
-                      <td className="py-2.5 px-3 text-center border-l border-m3-outline-variant/20">
-                        <div className="flex items-center justify-center gap-1.5">
-                          <input
-                            type="number"
-                            min="0"
-                            value={st.tanpa_keterangan}
-                            onChange={(e) => handleAttendanceChange(st.student_id, 'tanpa_keterangan', e.target.value)}
-                            className="w-14 px-2 py-1.5 text-center font-bold text-xs rounded-xl border border-m3-outline bg-m3-surface text-m3-on-surface focus:outline-none focus:border-m3-primary min-h-[36px]"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleIncrementAttendance(st.student_id, 'tanpa_keterangan')}
-                            className="w-8 h-8 rounded-full bg-rose-100 hover:bg-rose-200 text-rose-900 font-bold text-xs flex items-center justify-center cursor-pointer"
-                            title="Tambah 1"
-                            aria-label={`Tambah alpa ${st.student_name}`}
-                          >
-                            +
-                          </button>
-                        </div>
-                      </td>
-
-                      {/* Total */}
-                      <td className="py-3.5 px-3 text-center border-l border-m3-outline-variant/20 bg-m3-surface-container/20 font-bold">
-                        <span
-                          className={`inline-block px-2.5 py-0.5 rounded-full text-xs ${
-                            st.total > 5
-                              ? 'bg-rose-100 text-rose-950 font-black border border-rose-300'
-                              : st.total > 0
-                              ? 'bg-m3-surface-variant text-m3-on-surface-variant'
-                              : 'text-m3-outline'
-                          }`}
-                        >
-                          {st.total} hari
-                        </span>
-                      </td>
-                    </tr>
+                    <AttendanceStudentRow
+                      key={st.student_id}
+                      student={st}
+                      index={idx}
+                      onChange={handleAttendanceChange}
+                      onIncrement={handleIncrementAttendance}
+                    />
                   ))
                 )}
               </tbody>
@@ -1118,66 +1381,13 @@ export const Attendance: React.FC = () => {
                   </tr>
                 ) : (
                   filteredNotes.map((st, idx) => (
-                    <tr key={st.student_id} className="hover:bg-m3-surface-container/30 transition-colors">
-                      <td className="py-3.5 px-3 text-center text-m3-outline font-medium">{idx + 1}</td>
-                      <td className="py-3.5 px-4">
-                        <p className="font-bold text-m3-on-surface truncate">{st.student_name}</p>
-                        <p className="text-[10px] text-m3-outline font-mono">NISN: {st.nisn || '-'}</p>
-                      </td>
-
-                      <td className="py-3.5 px-4 border-l border-m3-outline-variant/20 space-y-2">
-                        <textarea
-                          rows={2}
-                          value={st.catatan}
-                          onChange={(e) => handleNoteChange(st.student_id, e.target.value)}
-                          placeholder="Tuliskan catatan perkembangan belajar siswa selama tengah semester..."
-                          className="w-full px-3.5 py-2 text-xs leading-relaxed rounded-xl border border-m3-outline bg-m3-surface focus:outline-none focus:border-m3-primary focus:ring-1 focus:ring-m3-primary text-m3-on-surface"
-                        />
-
-                        {/* Quick Templates */}
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[10px] text-m3-outline font-semibold flex items-center gap-1">
-                            <FileText className="w-3 h-3 text-amber-600" /> Template:
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleApplyNoteTemplate(
-                                st.student_id,
-                                'Pertahankan prestasi belajarmu, tetap rajin dan terus tingkatkan keaktifan serta rasa ingin tahu di kelas.'
-                              )
-                            }
-                            className="px-2.5 py-1 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-950 text-[10px] font-semibold border border-emerald-300 transition-colors cursor-pointer"
-                          >
-                            Prestasi Baik
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleApplyNoteTemplate(
-                                st.student_id,
-                                'Tingkatkan kedisiplinan, ketertiban dalam kehadiran, serta keaktifan menyelesaikan tugas praktikum kejuruan.'
-                              )
-                            }
-                            className="px-2.5 py-1 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-950 text-[10px] font-semibold border border-blue-300 transition-colors cursor-pointer"
-                          >
-                            Tingkatkan Disiplin
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleApplyNoteTemplate(
-                                st.student_id,
-                                'Perlu pendampingan lebih lanjut dalam memahami materi kejuruan dan lebih proaktif berdiskusi dengan guru maupun teman.'
-                              )
-                            }
-                            className="px-2.5 py-1 rounded-full bg-amber-50 hover:bg-amber-100 text-amber-950 text-[10px] font-semibold border border-amber-300 transition-colors cursor-pointer"
-                          >
-                            Perlu Bimbingan
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
+                    <WaliNoteStudentRow
+                      key={st.student_id}
+                      student={st}
+                      index={idx}
+                      onNoteChange={handleNoteChange}
+                      onApplyTemplate={handleApplyNoteTemplate}
+                    />
                   ))
                 )}
               </tbody>

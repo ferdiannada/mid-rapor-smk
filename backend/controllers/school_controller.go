@@ -1,7 +1,10 @@
 package controllers
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,9 +12,18 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/services"
 	"rapor-smk-backend/utils"
+)
+
+const (
+	maxSchoolProfileBodyBytes = 7 * 1024 * 1024 // Allows 2x 2MB base64 logos (~5.4MB) + metadata fields
+	maxSchoolLogoDataURLLen   = 3 * 1024 * 1024 // ~2.25MB binary image encoded in base64
+	maxLogoUploadBodyBytes    = 3 * 1024 * 1024 // Hard cap before Gin multipart parser buffers 32MiB
 )
 
 type SchoolController struct{}
@@ -20,12 +32,23 @@ func NewSchoolController() *SchoolController {
 	return &SchoolController{}
 }
 
-// GetProfile retrieves the active school identity profile
+// GetProfile retrieves the active school identity profile (Redis/singleflight cached + ETag / 304 support)
 func (ctrl *SchoolController) GetProfile(c *gin.Context) {
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	var profile models.SchoolProfile
 
-	if err := db.Order("updated_at DESC").First(&profile).Error; err != nil {
+	cachedProfile, found, err := services.GetCachedSchoolProfile(db)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"status":  "error",
+			"message": "Gagal memuat profil identitas sekolah",
+		})
+		return
+	}
+
+	if found && cachedProfile != nil {
+		profile = *cachedProfile
+	} else {
 		profile = models.SchoolProfile{
 			ID:                "default",
 			NamaSekolah:       "SMK NEGERI 1 KOTA",
@@ -45,6 +68,22 @@ func (ctrl *SchoolController) GetProfile(c *gin.Context) {
 	}
 
 	profile.SemesterFormat = models.NormalizeSemesterFormat(profile.SemesterFormat)
+	if c.Query("include_logos") == "false" {
+		profile.LogoKiri = ""
+		profile.LogoKanan = ""
+	}
+
+	// Compute stable ETag so repeat fetches skip transferring multi-MB base64 logos
+	payloadBytes, _ := json.Marshal(profile)
+	sum := sha256.Sum256(payloadBytes)
+	etag := fmt.Sprintf("\"%s\"", hex.EncodeToString(sum[:16]))
+
+	c.Header("ETag", etag)
+	c.Header("Cache-Control", "private, max-age=300, must-revalidate")
+	if strings.TrimSpace(c.GetHeader("If-None-Match")) == etag {
+		c.Status(http.StatusNotModified)
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -54,13 +93,15 @@ func (ctrl *SchoolController) GetProfile(c *gin.Context) {
 
 // UpdateProfile updates or creates the school profile
 func (ctrl *SchoolController) UpdateProfile(c *gin.Context) {
-	db := config.DB
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSchoolProfileBodyBytes)
+
+	db := config.DB.WithContext(c.Request.Context())
 	var input models.SchoolProfile
 
 	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"status":  "error",
-			"message": "Format data tidak valid: " + err.Error(),
+			"message": "Format data tidak valid atau ukuran payload melebihi batas: " + err.Error(),
 		})
 		return
 	}
@@ -87,8 +128,15 @@ func (ctrl *SchoolController) UpdateProfile(c *gin.Context) {
 	input.NPSN = npsn
 	input.SemesterFormat = models.NormalizeSemesterFormat(input.SemesterFormat)
 
-	// Validate logo URLs to block XSS, SVG scripts, and headless Chrome file:// SSRF
+	// Validate logo URLs and enforce size cap to block XSS, SSRF, and oversized TOAST bloat
 	if strings.TrimSpace(input.LogoKiri) != "" {
+		if len(input.LogoKiri) > maxSchoolLogoDataURLLen {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+				"status":  "error",
+				"message": "Ukuran data logo kiri melebihi batas maksimal 2 MB.",
+			})
+			return
+		}
 		cleanLogo := utils.SanitizeLogoURL(input.LogoKiri)
 		if cleanLogo == "" {
 			c.JSON(http.StatusBadRequest, gin.H{
@@ -100,6 +148,13 @@ func (ctrl *SchoolController) UpdateProfile(c *gin.Context) {
 		input.LogoKiri = cleanLogo
 	}
 	if strings.TrimSpace(input.LogoKanan) != "" {
+		if len(input.LogoKanan) > maxSchoolLogoDataURLLen {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+				"status":  "error",
+				"message": "Ukuran data logo kanan melebihi batas maksimal 2 MB.",
+			})
+			return
+		}
 		cleanLogo := utils.SanitizeLogoURL(input.LogoKanan)
 		if cleanLogo == "" {
 			c.JSON(http.StatusBadRequest, gin.H{
@@ -115,37 +170,54 @@ func (ctrl *SchoolController) UpdateProfile(c *gin.Context) {
 	currentUserIDStr, _ := currentUserID.(string)
 
 	var existing models.SchoolProfile
-	err := db.Order("updated_at DESC").First(&existing).Error
-
-	if err != nil {
-		input.ID = "default"
-		input.CreatedAt = time.Now()
-		input.UpdatedAt = time.Now()
-		input.UpdatedBy = currentUserIDStr
-		if err := db.Create(&input).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"status":  "error",
-				"message": "Gagal menyimpan identitas sekolah: " + err.Error(),
-			})
-			return
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := utils.AcquireAdvisoryXactLock(tx, "school_profile:write"); err != nil {
+			return err
 		}
-		existing = input
-	} else {
+
+		now := time.Now()
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Order("updated_at DESC").First(&existing).Error; err != nil {
+			input.ID = "default"
+			input.CreatedAt = now
+			input.UpdatedAt = now
+			input.UpdatedBy = currentUserIDStr
+			if err := tx.Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "id"}},
+				DoUpdates: clause.AssignmentColumns([]string{
+					"nama_sekolah", "npsn", "nss", "bentuk_pendidikan", "status_sekolah",
+					"alamat", "desa_kelurahan", "kecamatan", "kabupaten_kota", "provinsi",
+					"kode_pos", "telepon", "email", "website",
+					"kop_baris_1", "kop_baris_2", "kop_baris_3", "logo_kiri", "logo_kanan",
+					"kepala_sekolah_nama", "kepala_sekolah_nip", "titimangsa_tempat",
+					"tanggal_rapor_pts", "tanggal_rapor_pas", "semester_format",
+					"updated_at", "updated_by",
+				}),
+			}).Create(&input).Error; err != nil {
+				return err
+			}
+			existing = input
+			return nil
+		}
+
 		input.ID = existing.ID
 		input.CreatedAt = existing.CreatedAt
-		input.UpdatedAt = time.Now()
+		input.UpdatedAt = now
 		input.UpdatedBy = currentUserIDStr
-		// Select("*").Omit("id", "created_at") memastikan field bernilai kosong (seperti string kosong "")
-		// tetap diperbarui ke database dan tidak dilewati oleh mekanisme default GORM.
-		if err := db.Model(&existing).Select("*").Omit("id", "created_at").Updates(&input).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"status":  "error",
-				"message": "Gagal memperbarui identitas sekolah: " + err.Error(),
-			})
-			return
+		if err := tx.Model(&models.SchoolProfile{}).Where("id = ?", existing.ID).Select("*").Omit("id", "created_at").Updates(&input).Error; err != nil {
+			return err
 		}
-		_ = db.First(&existing, "id = ?", existing.ID)
+		existing = input
+		return nil
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"status":  "error",
+			"message": "Gagal memperbarui identitas sekolah: " + err.Error(),
+		})
+		return
 	}
+
+	utils.InvalidateSchoolProfileCache()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -156,6 +228,9 @@ func (ctrl *SchoolController) UpdateProfile(c *gin.Context) {
 
 // UploadLogo handles direct image upload and returns a data URL
 func (ctrl *SchoolController) UploadLogo(c *gin.Context) {
+	// Cap raw request body before Gin parses multipart form (prevents 32MiB memory spikes)
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxLogoUploadBodyBytes)
+
 	fileHeader, err := c.FormFile("logo")
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{

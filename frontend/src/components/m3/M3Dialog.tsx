@@ -1,6 +1,11 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
+
+// Reference-counted body scroll lock prevents stacked modals (e.g. InPlaceReauthModal)
+// from leaving document.body.style.overflow stuck at 'hidden'.
+let activeDialogLockCount = 0;
+let savedBodyOverflow = '';
 
 export interface M3DialogProps {
   isOpen: boolean;
@@ -21,22 +26,34 @@ export const M3Dialog: React.FC<M3DialogProps> = ({
   actions,
   maxWidth = 'max-w-lg',
 }) => {
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
+
   useEffect(() => {
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
 
-    const originalOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    if (activeDialogLockCount === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
+    activeDialogLockCount += 1;
     window.addEventListener('keydown', handleKeyDown);
 
     return () => {
-      document.body.style.overflow = originalOverflow;
+      activeDialogLockCount = Math.max(0, activeDialogLockCount - 1);
+      if (activeDialogLockCount === 0) {
+        document.body.style.overflow = savedBodyOverflow;
+      }
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isOpen, onClose]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 

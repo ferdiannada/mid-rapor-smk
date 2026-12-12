@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"rapor-smk-backend/models"
 	"rapor-smk-backend/utils"
 )
@@ -86,10 +88,8 @@ func (s *PklService) EnsureDefaultPklTPs(db *gorm.DB, jurusanKode string) ([]mod
 	v, err, _ := pklSeedSF.Do(kode, func() (interface{}, error) {
 		var result []models.PklLearningObjective
 		txErr := db.Transaction(func(tx *gorm.DB) error {
-			if tx.Dialector.Name() == "postgres" {
-				if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "pkl_tp_seed:"+kode).Error; err != nil {
-					return err
-				}
+			if err := utils.AcquireAdvisoryXactLock(tx, "pkl_tp_seed:"+kode); err != nil {
+				return err
 			}
 			if err := tx.Where("jurusan_kode = ?", kode).Order("urutan ASC, kode_tp ASC").Find(&result).Error; err != nil {
 				return err
@@ -98,18 +98,21 @@ func (s *PklService) EnsureDefaultPklTPs(db *gorm.DB, jurusanKode string) ([]mod
 				return nil
 			}
 			defaults := DefaultPklLearningObjectivesTemplate(kode)
-			if err := tx.Create(&defaults).Error; err != nil {
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&defaults).Error; err != nil {
 				return err
 			}
-			result = defaults
-			return nil
+			return tx.Where("jurusan_kode = ?", kode).Order("urutan ASC, kode_tp ASC").Find(&result).Error
 		})
 		return result, txErr
 	})
 	if err != nil {
 		return nil, err
 	}
-	return v.([]models.PklLearningObjective), nil
+	// Return a cloned slice so coalesced singleflight callers never alias a shared mutable backing array
+	shared := v.([]models.PklLearningObjective)
+	out := make([]models.PklLearningObjective, len(shared))
+	copy(out, shared)
+	return out, nil
 }
 
 // ExtractAvailableJurusanCodes discovers unique jurusan codes from rombels.
@@ -253,7 +256,7 @@ type CertificateExportRow struct {
 // BuildCertificateExportRows builds certificate export rows filtered by semester and optional jurusan codes.
 func (s *PklService) BuildCertificateExportRows(db *gorm.DB, semesterID string, allowedJurusan []string, filterJurusan string) ([]CertificateExportRow, error) {
 	query := db.Preload("Dudika").
-		Preload("Pembimbing").
+		Preload("Pembimbing", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name") }).
 		Preload("Members.Student.Rombel").
 		Where("semester_id = ?", semesterID)
 
@@ -267,9 +270,19 @@ func (s *PklService) BuildCertificateExportRows(db *gorm.DB, semesterID string, 
 	if err := query.Order("jurusan_kode ASC, created_at ASC").Find(&groups).Error; err != nil {
 		return nil, err
 	}
+	if len(groups) == 0 {
+		return []CertificateExportRow{}, nil
+	}
+
+	groupIDs := make([]string, len(groups))
+	for i, grp := range groups {
+		groupIDs[i] = grp.ID
+	}
 
 	var grades []models.PklGrade
-	db.Where("semester_id = ?", semesterID).Find(&grades)
+	if err := db.Where("pkl_group_id IN ? AND semester_id = ?", groupIDs, semesterID).Find(&grades).Error; err != nil {
+		return nil, err
+	}
 	gradeByStudent := make(map[string]models.PklGrade, len(grades))
 	for _, g := range grades {
 		gradeByStudent[g.StudentID] = g
@@ -333,13 +346,14 @@ func (s *PklService) BuildCertificateExportRows(db *gorm.DB, semesterID string, 
 	return rows, nil
 }
 
-// ExportCertificateCSV renders CertificateExportRows into a UTF-8 BOM CSV for Excel compatibility.
-func (s *PklService) ExportCertificateCSV(rows []CertificateExportRow) ([]byte, error) {
-	var buf bytes.Buffer
+// StreamCertificateCSV streams CertificateExportRows as UTF-8 BOM CSV directly to w without buffering in RAM.
+func (s *PklService) StreamCertificateCSV(w io.Writer, rows []CertificateExportRow) error {
 	// Write UTF-8 BOM so Microsoft Excel preserves Indonesian characters properly
-	buf.Write([]byte{0xEF, 0xBB, 0xBF})
+	if _, err := w.Write([]byte{0xEF, 0xBB, 0xBF}); err != nil {
+		return err
+	}
 
-	writer := csv.NewWriter(&buf)
+	writer := csv.NewWriter(w)
 	headers := []string{
 		"No",
 		"NIS",
@@ -359,7 +373,7 @@ func (s *PklService) ExportCertificateCSV(rows []CertificateExportRow) ([]byte, 
 		"Capaian Kompetensi",
 	}
 	if err := writer.Write(headers); err != nil {
-		return nil, err
+		return err
 	}
 
 	for _, r := range rows {
@@ -387,12 +401,18 @@ func (s *PklService) ExportCertificateCSV(rows []CertificateExportRow) ([]byte, 
 			utils.SanitizeCSVCell(r.DeskripsiCapaian),
 		}
 		if err := writer.Write(record); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
 	writer.Flush()
-	if err := writer.Error(); err != nil {
+	return writer.Error()
+}
+
+// ExportCertificateCSV renders CertificateExportRows into a UTF-8 BOM CSV byte slice for tests/callers.
+func (s *PklService) ExportCertificateCSV(rows []CertificateExportRow) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := s.StreamCertificateCSV(&buf, rows); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

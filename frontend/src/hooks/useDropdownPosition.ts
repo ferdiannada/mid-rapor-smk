@@ -1,4 +1,4 @@
-import { useState, useLayoutEffect, useCallback, RefObject } from 'react';
+import { useState, useLayoutEffect, useCallback, useRef, RefObject } from 'react';
 
 export interface DropdownPositionStyle {
   position: 'fixed';
@@ -14,6 +14,23 @@ export interface DropdownPositionStyle {
 export interface UseDropdownPositionOptions {
   minWidth?: number;
   offset?: number;
+  ignoreRef?: RefObject<HTMLElement | null>;
+}
+
+function isSameStyle(
+  a: DropdownPositionStyle | null,
+  b: DropdownPositionStyle | null
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.top === b.top &&
+    a.bottom === b.bottom &&
+    a.left === b.left &&
+    a.width === b.width &&
+    a.maxHeight === b.maxHeight &&
+    a.transformOrigin === b.transformOrigin
+  );
 }
 
 export const useDropdownPosition = (
@@ -23,6 +40,12 @@ export const useDropdownPosition = (
 ): DropdownPositionStyle | null => {
   const minWidth = options?.minWidth ?? 280;
   const offset = options?.offset ?? 6;
+  const ignoreRef = options?.ignoreRef;
+  const ignoreRefCurrent = useRef(ignoreRef);
+
+  useLayoutEffect(() => {
+    ignoreRefCurrent.current = ignoreRef;
+  }, [ignoreRef]);
 
   const calculatePosition = useCallback((): DropdownPositionStyle | null => {
     if (!triggerRef.current) return null;
@@ -79,25 +102,41 @@ export const useDropdownPosition = (
       return;
     }
 
-    // Synchronously calculate position before browser paint
-    const initialPos = calculatePosition();
-    if (initialPos) {
-      setDropdownStyle(initialPos);
-    }
-
-    const handleUpdate = () => {
+    const applyPosition = () => {
       const pos = calculatePosition();
       if (pos) {
-        setDropdownStyle(pos);
+        setDropdownStyle((prev) => (isSameStyle(prev, pos) ? prev : pos));
       }
     };
 
-    window.addEventListener('resize', handleUpdate);
-    window.addEventListener('scroll', handleUpdate, true);
+    // Synchronously calculate position before browser paint
+    applyPosition();
+
+    let rafId: number | null = null;
+    const scheduleUpdate = (event?: Event) => {
+      // Ignore internal scrolls inside the dropdown listbox itself
+      const ignoredEl = ignoreRefCurrent.current?.current;
+      if (event && event.type === 'scroll' && ignoredEl && event.target instanceof Node) {
+        if (ignoredEl === event.target || ignoredEl.contains(event.target)) {
+          return;
+        }
+      }
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        applyPosition();
+      });
+    };
+
+    window.addEventListener('resize', scheduleUpdate, { passive: true });
+    window.addEventListener('scroll', scheduleUpdate, { capture: true, passive: true });
 
     return () => {
-      window.removeEventListener('resize', handleUpdate);
-      window.removeEventListener('scroll', handleUpdate, true);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      window.removeEventListener('resize', scheduleUpdate);
+      window.removeEventListener('scroll', scheduleUpdate, true);
     };
   }, [isOpen, calculatePosition]);
 

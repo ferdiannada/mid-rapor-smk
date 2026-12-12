@@ -25,12 +25,14 @@ type Config struct {
 	Port    int
 
 	// Database
-	DBHost     string
-	DBPort     int
-	DBUser     string
-	DBPassword string
-	DBName     string
-	DBSSLMode  string
+	DBHost         string
+	DBPort         int
+	DBUser         string
+	DBPassword     string
+	DBName         string
+	DBSSLMode      string
+	DBMaxOpenConns int
+	DBMaxIdleConns int
 
 	// Redis
 	RedisHost     string
@@ -86,12 +88,14 @@ func Load() (*Config, error) {
 		AppName: getEnv("APP_NAME", "rapor-smk-backend"),
 		Port:    getEnvInt("PORT", 8080),
 
-		DBHost:     getEnv("DB_HOST", "localhost"),
-		DBPort:     getEnvInt("DB_PORT", 5432),
-		DBUser:     getEnv("DB_USER", "postgres"),
-		DBPassword: getEnv("DB_PASSWORD", "postgrespassword"),
-		DBName:     getEnv("DB_NAME", "rapor_smk"),
-		DBSSLMode:  getEnv("DB_SSLMODE", "disable"),
+		DBHost:         getEnv("DB_HOST", "localhost"),
+		DBPort:         getEnvInt("DB_PORT", 5432),
+		DBUser:         getEnv("DB_USER", "postgres"),
+		DBPassword:     getEnv("DB_PASSWORD", "postgrespassword"),
+		DBName:         getEnv("DB_NAME", "rapor_smk"),
+		DBSSLMode:      getEnv("DB_SSLMODE", "disable"),
+		DBMaxOpenConns: getEnvInt("DB_MAX_OPEN_CONNS", 40),
+		DBMaxIdleConns: getEnvInt("DB_MAX_IDLE_CONNS", 15),
 
 		RedisHost:     getEnv("REDIS_HOST", "localhost:6379"),
 		RedisPassword: os.Getenv("REDIS_PASSWORD"),

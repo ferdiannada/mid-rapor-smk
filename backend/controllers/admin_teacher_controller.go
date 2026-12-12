@@ -13,6 +13,7 @@ import (
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/middleware"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/utils"
 )
 
 // -------------------------------------------------------------
@@ -27,14 +28,26 @@ type TeacherListItem struct {
 }
 
 func (ctrl *AdminMasterController) GetTeachers(c *gin.Context) {
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
+	pag := utils.ParsePagination(c)
+
+	userQuery := db.Model(&models.User{})
+	var total int64
+	if pag.Enabled {
+		if err := userQuery.Count(&total).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menghitung data guru"})
+			return
+		}
+		userQuery = userQuery.Limit(pag.Limit).Offset(pag.Offset)
+	}
+
 	var users []models.User
-	if err := db.Order("role ASC, name ASC").Find(&users).Error; err != nil {
+	if err := userQuery.Order("role ASC, name ASC").Find(&users).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal memuat data guru"})
 		return
 	}
 
-	// Ambil seluruh rombel dan hitung jumlah siswa per rombel
+	// Ambil seluruh rombel dan hitung jumlah siswa aktif per rombel
 	var rombels []models.Rombel
 	db.Find(&rombels)
 
@@ -45,6 +58,7 @@ func (ctrl *AdminMasterController) GetTeachers(c *gin.Context) {
 	var studentCounts []RombelCount
 	db.Model(&models.Student{}).
 		Select("rombel_id, count(*) as count").
+		Where("is_active = ?", true).
 		Group("rombel_id").
 		Scan(&studentCounts)
 
@@ -123,11 +137,15 @@ func (ctrl *AdminMasterController) GetTeachers(c *gin.Context) {
 		results = append(results, item)
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"status":   "success",
 		"teachers": results,
 		"count":    len(results),
-	})
+	}
+	if pag.Enabled {
+		resp["pagination"] = utils.BuildPaginationMeta(pag, total)
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 type CreateTeacherInput struct {
@@ -146,7 +164,7 @@ func (ctrl *AdminMasterController) CreateTeacher(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	nipNik := strings.TrimSpace(input.NipNik)
 	email := strings.TrimSpace(input.Email)
 	name := strings.TrimSpace(input.Name)
@@ -182,7 +200,7 @@ func (ctrl *AdminMasterController) CreateTeacher(c *gin.Context) {
 		}
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(rawPassword), bcrypt.DefaultCost)
+	hash, err := utils.BcryptHash(c.Request.Context(), []byte(rawPassword), bcrypt.DefaultCost)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal mengenkripsi kata sandi"})
 		return
@@ -209,14 +227,22 @@ func (ctrl *AdminMasterController) CreateTeacher(c *gin.Context) {
 		UpdatedAt:         now,
 	}
 
-	if err := db.Create(&user).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menambahkan guru: " + err.Error()})
+	var createErr error
+	if nipNik == "" {
+		createErr = db.Omit("nip_nik").Create(&user).Error
+	} else {
+		createErr = db.Create(&user).Error
+	}
+	if createErr != nil {
+		if utils.IsUniqueViolation(createErr) {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Email atau NIP/NIK sudah digunakan oleh akun lain"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menambahkan guru: " + createErr.Error()})
 		return
 	}
 
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "dashboard:stats").Err()
-	}
+	utils.InvalidateTeacherCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":   "success",
@@ -243,7 +269,7 @@ func (ctrl *AdminMasterController) UpdateTeacher(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	var user models.User
 	if err := db.First(&user, "id = ?", teacherID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data guru tidak ditemukan"})
@@ -262,8 +288,13 @@ func (ctrl *AdminMasterController) UpdateTeacher(c *gin.Context) {
 		}
 	}
 
+	updates := map[string]interface{}{
+		"is_manual_override": true,
+		"updated_at":         time.Now(),
+	}
+
 	if strings.TrimSpace(input.Name) != "" {
-		user.Name = strings.TrimSpace(input.Name)
+		updates["name"] = strings.TrimSpace(input.Name)
 	}
 	if strings.TrimSpace(input.NipNik) != "" {
 		newNip := strings.TrimSpace(input.NipNik)
@@ -274,7 +305,7 @@ func (ctrl *AdminMasterController) UpdateTeacher(c *gin.Context) {
 				c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "NIP/NIK sudah digunakan oleh akun lain"})
 				return
 			}
-			user.NipNik = newNip
+			updates["nip_nik"] = newNip
 		}
 	}
 	if strings.TrimSpace(input.Email) != "" {
@@ -286,32 +317,42 @@ func (ctrl *AdminMasterController) UpdateTeacher(c *gin.Context) {
 				c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Email sudah digunakan oleh akun lain"})
 				return
 			}
-			user.Email = newEmail
+			updates["email"] = newEmail
 		}
 	}
 	if input.Phone != "" {
-		user.Phone = strings.TrimSpace(input.Phone)
+		updates["phone"] = strings.TrimSpace(input.Phone)
 	}
 	if input.Role != "" {
 		if input.Role == string(models.RoleAdmin) {
-			user.Role = models.RoleAdmin
+			updates["role"] = models.RoleAdmin
 		} else {
-			user.Role = models.RoleGuru
+			updates["role"] = models.RoleGuru
 		}
 	}
 	if input.IsActive != nil {
-		user.IsActive = *input.IsActive
+		updates["is_active"] = *input.IsActive
 	}
 
-	user.IsManualOverride = true
-	user.UpdatedAt = time.Now()
-
-	if err := db.Save(&user).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan perubahan guru: " + err.Error()})
+	// Targeted update never overwrites password_hash or is_initial_password from concurrent ChangePassword/Reset
+	res := db.Model(&models.User{}).Where("id = ?", teacherID).Updates(updates)
+	if res.Error != nil {
+		if utils.IsUniqueViolation(res.Error) {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Email atau NIP/NIK sudah digunakan oleh akun lain"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan perubahan guru: " + res.Error.Error()})
+		return
+	}
+	if res.RowsAffected == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data guru tidak ditemukan"})
 		return
 	}
 
-	middleware.InvalidateUserAuthCache(user.ID)
+	_ = db.First(&user, "id = ?", teacherID).Error
+
+	middleware.InvalidateUserAuthCache(teacherID)
+	utils.InvalidateTeacherCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -329,9 +370,9 @@ func (ctrl *AdminMasterController) ResetTeacherPassword(c *gin.Context) {
 	var input ResetPasswordInput
 	_ = c.ShouldBindJSON(&input)
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	var user models.User
-	if err := db.First(&user, "id = ?", teacherID).Error; err != nil {
+	if err := db.Select("id, name, nip_nik").First(&user, "id = ?", teacherID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data guru tidak ditemukan"})
 		return
 	}
@@ -345,22 +386,27 @@ func (ctrl *AdminMasterController) ResetTeacherPassword(c *gin.Context) {
 		}
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPass), bcrypt.DefaultCost)
+	hash, err := utils.BcryptHash(c.Request.Context(), []byte(newPass), bcrypt.DefaultCost)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal mengenkripsi kata sandi"})
 		return
 	}
 
-	user.PasswordHash = string(hash)
-	user.IsInitialPassword = true
-	user.UpdatedAt = time.Now()
-
-	if err := db.Save(&user).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal mereset kata sandi: " + err.Error()})
+	res := db.Model(&models.User{}).Where("id = ?", teacherID).Updates(map[string]interface{}{
+		"password_hash":       string(hash),
+		"is_initial_password": true,
+		"updated_at":          time.Now(),
+	})
+	if res.Error != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal mereset kata sandi: " + res.Error.Error()})
+		return
+	}
+	if res.RowsAffected == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data guru tidak ditemukan"})
 		return
 	}
 
-	middleware.InvalidateUserAuthCache(user.ID)
+	middleware.InvalidateUserAuthCache(teacherID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":       "success",
@@ -378,24 +424,23 @@ func (ctrl *AdminMasterController) DeleteTeacher(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
-	var user models.User
-	if err := db.First(&user, "id = ?", teacherID).Error; err != nil {
+	db := config.DB.WithContext(c.Request.Context())
+	res := db.Model(&models.User{}).Where("id = ?", teacherID).Updates(map[string]interface{}{
+		"is_active":          false,
+		"is_manual_override": true,
+		"updated_at":         time.Now(),
+	})
+	if res.Error != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menonaktifkan guru: " + res.Error.Error()})
+		return
+	}
+	if res.RowsAffected == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data guru tidak ditemukan"})
 		return
 	}
 
-	// Soft delete / nonaktifkan
-	user.IsActive = false
-	user.IsManualOverride = true
-	user.UpdatedAt = time.Now()
-
-	if err := db.Save(&user).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menonaktifkan guru: " + err.Error()})
-		return
-	}
-
-	middleware.InvalidateUserAuthCache(user.ID)
+	middleware.InvalidateUserAuthCache(teacherID)
+	utils.InvalidateTeacherCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",

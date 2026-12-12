@@ -35,3 +35,12 @@ func InitRedis(cfg *Config) {
 
 	log.Printf("Connected to Redis at %s (DB=%d)", cfg.RedisHost, cfg.RedisDB)
 }
+
+func CloseRedis() {
+	if RDB == nil {
+		return
+	}
+	if err := RDB.Close(); err != nil {
+		log.Printf("Warning: gagal menutup koneksi Redis: %v", err)
+	}
+}

@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
 	"rapor-smk-backend/utils"
@@ -27,7 +29,7 @@ func NewDapodikConfigController(cfg *config.Config) *DapodikConfigController {
 
 func (ctrl *DapodikConfigController) GetConfig(c *gin.Context) {
 	var dbCfg models.DapodikConfig
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	err := db.Where("is_active = ?", true).Order("updated_at DESC").First(&dbCfg).Error
 	if err != nil {
@@ -69,7 +71,7 @@ func (ctrl *DapodikConfigController) GetConfig(c *gin.Context) {
 }
 
 func (ctrl *DapodikConfigController) GetAllConfigs(c *gin.Context) {
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	var configs []models.DapodikConfig
 	if err := db.Order("is_active DESC, updated_at DESC").Find(&configs).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -163,39 +165,36 @@ func (ctrl *DapodikConfigController) SaveConfig(c *gin.Context) {
 	}
 
 	token := strings.TrimSpace(input.DapodikToken)
-	db := config.DB
-
-	// If token is empty and an active config exists, keep previous token
-	if token == "" {
-		var existing models.DapodikConfig
-		if err := db.Where("is_active = ?", true).First(&existing).Error; err == nil {
-			token = existing.DapodikToken
-		}
-	}
-
-	if token == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"status":  "error",
-			"message": "Token Web Service Dapodik wajib diisi",
-		})
-		return
-	}
-
-	// Validasi jika token sudah pernah disimpan di database
-	var existingToken models.DapodikConfig
-	if err := db.Where("dapodik_token = ?", token).First(&existingToken).Error; err == nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"status":  "error",
-			"message": fmt.Sprintf("Token Dapodik ini sudah pernah disimpan pada koneksi '%s' (%s:%d). Silakan gunakan dropdown 'Pilih Koneksi Cepat' untuk mengaktifkan koneksi tersebut, atau gunakan token baru jika ini komputer yang berbeda.", existingToken.Name, existingToken.DapodikHost, existingToken.DapodikPort),
-		})
-		return
-	}
+	db := config.DB.WithContext(c.Request.Context())
 
 	userID, _ := c.Get("user_id")
 	userIDStr, _ := userID.(string)
 
-	// Begin transaction to deactivate old and insert new config
+	errEmptyToken := errors.New("empty_token")
+	errDuplicateToken := errors.New("duplicate_token")
+	var dupCfg models.DapodikConfig
+
+	// Begin advisory-locked transaction to deactivate old and insert new config safely
 	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := utils.AcquireAdvisoryXactLock(tx, "dapodik_config:active"); err != nil {
+			return err
+		}
+
+		// If token is empty and an active config exists, keep previous token
+		if token == "" {
+			var existing models.DapodikConfig
+			if err := tx.Where("is_active = ?", true).First(&existing).Error; err == nil {
+				token = existing.DapodikToken
+			}
+		}
+		if token == "" {
+			return errEmptyToken
+		}
+
+		if err := tx.Where("dapodik_token = ?", token).First(&dupCfg).Error; err == nil {
+			return errDuplicateToken
+		}
+
 		// Deactivate current active configs
 		if err := tx.Model(&models.DapodikConfig{}).Where("is_active = ?", true).Update("is_active", false).Error; err != nil {
 			return err
@@ -219,6 +218,27 @@ func (ctrl *DapodikConfigController) SaveConfig(c *gin.Context) {
 	})
 
 	if err != nil {
+		if errors.Is(err, errEmptyToken) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": "Token Web Service Dapodik wajib diisi",
+			})
+			return
+		}
+		if errors.Is(err, errDuplicateToken) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": fmt.Sprintf("Token Dapodik ini sudah pernah disimpan pada koneksi '%s' (%s:%d). Silakan gunakan dropdown 'Pilih Koneksi Cepat' untuk mengaktifkan koneksi tersebut, atau gunakan token baru jika ini komputer yang berbeda.", dupCfg.Name, dupCfg.DapodikHost, dupCfg.DapodikPort),
+			})
+			return
+		}
+		if utils.IsUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{
+				"status":  "error",
+				"message": "Token Dapodik sudah tersimpan pada koneksi lain.",
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
 			"message": fmt.Sprintf("Gagal menyimpan konfigurasi Dapodik: %v", err),
@@ -234,18 +254,63 @@ func (ctrl *DapodikConfigController) SaveConfig(c *gin.Context) {
 
 func (ctrl *DapodikConfigController) ActivateConfig(c *gin.Context) {
 	id := c.Param("id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	var target models.DapodikConfig
-	if err := db.Where("id = ?", id).First(&target).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
+	var alreadyActive bool
+	errNotFound := errors.New("config_not_found")
+
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := utils.AcquireAdvisoryXactLock(tx, "dapodik_config:active"); err != nil {
+			return err
+		}
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(&target).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound
+			}
+			return err
+		}
+		if target.IsActive {
+			alreadyActive = true
+			return nil
+		}
+
+		// Nonaktifkan semua koneksi lain yang sedang aktif
+		if err := tx.Model(&models.DapodikConfig{}).Where("is_active = ? AND id != ?", true, id).Update("is_active", false).Error; err != nil {
+			return err
+		}
+
+		// Aktifkan koneksi target dan pastikan benar-benar terbarui
+		res := tx.Model(&models.DapodikConfig{}).Where("id = ?", id).Updates(map[string]interface{}{
+			"is_active":  true,
+			"updated_at": time.Now(),
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errNotFound
+		}
+		target.IsActive = true
+		return nil
+	})
+
+	if err != nil {
+		if errors.Is(err, errNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{
+				"status":  "error",
+				"message": "Konfigurasi Dapodik tidak ditemukan",
+			})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
-			"message": "Konfigurasi Dapodik tidak ditemukan",
+			"message": fmt.Sprintf("Gagal mengaktifkan koneksi: %v", err),
 		})
 		return
 	}
 
-	if target.IsActive {
+	if alreadyActive {
 		c.JSON(http.StatusOK, gin.H{
 			"status":  "success",
 			"message": fmt.Sprintf("Koneksi '%s' sudah aktif", target.Name),
@@ -254,28 +319,6 @@ func (ctrl *DapodikConfigController) ActivateConfig(c *gin.Context) {
 		return
 	}
 
-	err := db.Transaction(func(tx *gorm.DB) error {
-		// Nonaktifkan semua koneksi yang sedang aktif
-		if err := tx.Model(&models.DapodikConfig{}).Where("is_active = ?", true).Update("is_active", false).Error; err != nil {
-			return err
-		}
-
-		// Aktifkan koneksi target
-		return tx.Model(&models.DapodikConfig{}).Where("id = ?", id).Updates(map[string]interface{}{
-			"is_active":  true,
-			"updated_at": time.Now(),
-		}).Error
-	})
-
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"status":  "error",
-			"message": fmt.Sprintf("Gagal mengaktifkan koneksi: %v", err),
-		})
-		return
-	}
-
-	target.IsActive = true
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
 		"message": fmt.Sprintf("Koneksi '%s' (%s:%d) berhasil diaktifkan!", target.Name, target.DapodikHost, target.DapodikPort),
@@ -285,26 +328,43 @@ func (ctrl *DapodikConfigController) ActivateConfig(c *gin.Context) {
 
 func (ctrl *DapodikConfigController) DeleteConfig(c *gin.Context) {
 	id := c.Param("id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	var target models.DapodikConfig
-	if err := db.Where("id = ?", id).First(&target).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"status":  "error",
-			"message": "Konfigurasi Dapodik tidak ditemukan",
-		})
-		return
-	}
+	errNotFound := errors.New("config_not_found")
+	errActive := errors.New("config_is_active")
 
-	if target.IsActive {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"status":  "error",
-			"message": "Koneksi yang sedang aktif tidak dapat dihapus. Silakan aktifkan koneksi lain terlebih dahulu.",
-		})
-		return
-	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := utils.AcquireAdvisoryXactLock(tx, "dapodik_config:active"); err != nil {
+			return err
+		}
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(&target).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound
+			}
+			return err
+		}
+		if target.IsActive {
+			return errActive
+		}
+		return tx.Where("id = ? AND is_active = ?", id, false).Delete(&models.DapodikConfig{}).Error
+	})
 
-	if err := db.Delete(&target).Error; err != nil {
+	if err != nil {
+		if errors.Is(err, errNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{
+				"status":  "error",
+				"message": "Konfigurasi Dapodik tidak ditemukan",
+			})
+			return
+		}
+		if errors.Is(err, errActive) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": "Koneksi yang sedang aktif tidak dapat dihapus. Silakan aktifkan koneksi lain terlebih dahulu.",
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
 			"message": fmt.Sprintf("Gagal menghapus konfigurasi: %v", err),
@@ -330,7 +390,7 @@ func (ctrl *DapodikConfigController) TestConnection(c *gin.Context) {
 	var input TestConnectionInput
 	_ = c.ShouldBindJSON(&input)
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	host := strings.TrimSpace(input.DapodikHost)
 	port := input.DapodikPort
@@ -376,8 +436,8 @@ func (ctrl *DapodikConfigController) TestConnection(c *gin.Context) {
 
 	if timeoutSec <= 0 {
 		timeoutSec = 5
-	} else if timeoutSec > 60 {
-		timeoutSec = 60
+	} else if timeoutSec > 15 {
+		timeoutSec = 15
 	}
 
 	validatedHost, hostErr := utils.ValidateDapodikHostPort(host, port)
@@ -399,7 +459,7 @@ func (ctrl *DapodikConfigController) TestConnection(c *gin.Context) {
 	}
 
 	targetURL := fmt.Sprintf("http://%s:%d/WebService/getGtk?npsn=%s", host, port, url.QueryEscape(npsn))
-	req, err := http.NewRequest("GET", targetURL, nil)
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodGet, targetURL, nil)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"status":  "failed",
@@ -440,6 +500,7 @@ func (ctrl *DapodikConfigController) TestConnection(c *gin.Context) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		c.JSON(http.StatusOK, gin.H{
 			"status":     "failed",
 			"server":     serverAddr,
@@ -450,6 +511,7 @@ func (ctrl *DapodikConfigController) TestConnection(c *gin.Context) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		c.JSON(http.StatusOK, gin.H{
 			"status":     "failed",
 			"server":     serverAddr,
@@ -459,7 +521,7 @@ func (ctrl *DapodikConfigController) TestConnection(c *gin.Context) {
 		return
 	}
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	bodyStr := string(bodyBytes)
 
 	if strings.Contains(bodyStr, "403 Forbidden") || strings.Contains(bodyStr, "Aplikasi tidak terdaftar") || strings.Contains(bodyStr, `"success":false`) {

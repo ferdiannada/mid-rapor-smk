@@ -10,6 +10,7 @@ import {
 import { TeacherItem, Rombel, TeachingAssignment, Subject, User } from '../../../types';
 import { PaginationBar } from '../../../components/common/PaginationBar';
 import { SearchableRombelSelect } from '../../../components/common/SearchableRombelSelect';
+import { useDebouncedValue } from '../../../hooks/useDebouncedValue';
 
 export interface TeacherAssignmentGroup {
   guru: User;
@@ -26,7 +27,7 @@ export interface TeacherAssignmentGroup {
 interface AssignmentsTabProps {
   teachers: TeacherItem[];
   activeRombels: Rombel[];
-  assignments: TeachingAssignment[];
+  groupedAssignments: TeacherAssignmentGroup[];
   isLoading: boolean;
   onAddAssignment: () => void;
   onOpenDetail: (guruId: string) => void;
@@ -35,12 +36,13 @@ interface AssignmentsTabProps {
 export const AssignmentsTab: React.FC<AssignmentsTabProps> = ({
   teachers,
   activeRombels,
-  assignments,
+  groupedAssignments,
   isLoading,
   onAddAssignment,
   onOpenDetail,
 }) => {
   const [assignmentSearch, setAssignmentSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(assignmentSearch, 200);
   const [assignmentRombelFilter, setAssignmentRombelFilter] = useState('all');
   const [assignmentTeacherFilter, setAssignmentTeacherFilter] = useState('all');
   const [assignmentPage, setAssignmentPage] = useState(1);
@@ -58,56 +60,9 @@ export const AssignmentsTab: React.FC<AssignmentsTabProps> = ({
     setAssignmentPage(1);
   };
 
-  const groupedAssignments = useMemo(() => {
-    const map = new Map<string, TeacherAssignmentGroup>();
-
-    assignments.forEach((assign) => {
-      const guruId = assign.guru_id || assign.guru?.id || 'unknown';
-      if (!map.has(guruId)) {
-        const teacherObj: User =
-          teachers.find((t) => t.id === guruId) ||
-          assign.guru ||
-          { id: guruId, name: 'Guru Tidak Diketahui', role: 'guru', email: '', is_initial_password: false };
-
-        map.set(guruId, {
-          guru: teacherObj,
-          guru_id: guruId,
-          total_assignments: 0,
-          total_jam: 0,
-          unique_subjects: [],
-          unique_rombels: [],
-          assignments: [],
-          has_manual_override: false,
-          has_dapodik: false,
-        });
-      }
-
-      const group = map.get(guruId)!;
-      group.total_assignments += 1;
-      group.total_jam += assign.jam_per_minggu || 0;
-      group.assignments.push(assign);
-
-      if (assign.is_manual_override) group.has_manual_override = true;
-      else group.has_dapodik = true;
-
-      if (assign.subject && !group.unique_subjects.some((s) => s.id === assign.subject?.id)) {
-        group.unique_subjects.push(assign.subject);
-      }
-      if (assign.rombel && !group.unique_rombels.some((r) => r.id === assign.rombel?.id)) {
-        group.unique_rombels.push(assign.rombel);
-      }
-    });
-
-    return Array.from(map.values()).sort((a, b) => {
-      const nameA = a.guru?.name || '';
-      const nameB = b.guru?.name || '';
-      return nameA.localeCompare(nameB);
-    });
-  }, [assignments, teachers]);
-
   const filteredTeacherAssignmentGroups = useMemo(() => {
+    const search = debouncedSearch.toLowerCase().trim();
     return groupedAssignments.filter((g) => {
-      const search = assignmentSearch.toLowerCase().trim();
       const teacherName = g.guru?.name?.toLowerCase() || '';
       const teacherNip = (g.guru as { nip_nik?: string })?.nip_nik?.toLowerCase() || '';
 
@@ -127,7 +82,7 @@ export const AssignmentsTab: React.FC<AssignmentsTabProps> = ({
 
       return matchSearch && matchTeacher && matchRombel;
     });
-  }, [groupedAssignments, assignmentSearch, assignmentTeacherFilter, assignmentRombelFilter]);
+  }, [groupedAssignments, debouncedSearch, assignmentTeacherFilter, assignmentRombelFilter]);
 
   const assignmentTotalPages = useMemo(() => {
     if (assignmentPageSize <= 0) return 1;

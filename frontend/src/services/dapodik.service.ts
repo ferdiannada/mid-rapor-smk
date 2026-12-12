@@ -1,5 +1,12 @@
 import { api } from './api';
-import { DapodikConfig, TestConnectionResult, SyncSummary, SyncOptions } from '../types';
+import {
+  DapodikConfig,
+  TestConnectionResult,
+  SyncSummary,
+  SyncOptions,
+  DapodikSyncJobStatus,
+  DapodikSyncAcceptedResponse,
+} from '../types';
 
 export const dapodikService = {
   async getConfig(): Promise<{ config: DapodikConfig }> {
@@ -39,7 +46,18 @@ export const dapodikService = {
     return api.post<TestConnectionResult>('/admin/dapodik/test-connection', input);
   },
 
-  async sync(options: SyncOptions): Promise<SyncSummary> {
-    return api.post<SyncSummary>('/admin/dapodik/sync', options);
+  async sync(options: SyncOptions): Promise<DapodikSyncAcceptedResponse | SyncSummary> {
+    return api.post<DapodikSyncAcceptedResponse | SyncSummary>('/admin/dapodik/sync', options);
+  },
+
+  async getSyncStatus(
+    jobId?: string,
+    signal?: AbortSignal
+  ): Promise<{ status: string; job: DapodikSyncJobStatus }> {
+    const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : '';
+    return api.get<{ status: string; job: DapodikSyncJobStatus }>(
+      `/admin/dapodik/sync/status${qs}`,
+      { signal, bypassCache: true }
+    );
   },
 };

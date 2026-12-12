@@ -14,8 +14,8 @@ export default defineConfig(({ mode }) => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
-        includeAssets: ['favicon.svg', 'icons.svg', 'vite.svg'],
+        registerType: 'prompt',
+        includeAssets: [],
         manifest: {
           name: 'Rapor SMK (Kurikulum Merdeka)',
           short_name: 'Rapor SMK',
@@ -36,13 +36,34 @@ export default defineConfig(({ mode }) => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+          // Precache core app shell only (favicon.svg and manifest.webmanifest are injected automatically
+          // by vite-plugin-pwa); lazy route chunks are cached on visit via runtimeCaching.
+          globPatterns: [
+            'index.html',
+            'assets/index-*.{js,css}',
+            'assets/rolldown-runtime-*.js',
+            'assets/vendor-*.js',
+            'assets/m3-*.js',
+            'assets/workbox-*.js',
+          ],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api/],
-          clientsClaim: true,
-          skipWaiting: true,
           cleanupOutdatedCaches: true,
           runtimeCaching: [
+            {
+              urlPattern: /\/assets\/.*\.js$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'app-route-chunks',
+                expiration: {
+                  maxEntries: 60,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.(?:googleapis|gstatic)\.com\/.*/i,
               handler: 'CacheFirst',
@@ -76,6 +97,31 @@ export default defineConfig(({ mode }) => {
         },
       }),
     ],
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-react',
+                test: /node_modules[\\/](react|react-dom|react-router|react-router-dom|scheduler)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: 'vendor-icons',
+                test: /node_modules[\\/]lucide-react[\\/]/,
+                priority: 25,
+              },
+              {
+                name: 'vendor-utils',
+                test: /node_modules[\\/](idb|clsx|tailwind-merge)[\\/]/,
+                priority: 20,
+              },
+            ],
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, './src'),

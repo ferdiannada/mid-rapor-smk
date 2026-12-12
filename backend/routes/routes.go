@@ -190,6 +190,7 @@ func SetupRouter(cfg *config.Config) *gin.Engine {
 				adminOnly.DELETE("/dapodik/configs/:id", dapodikConfigCtrl.DeleteConfig)
 				adminOnly.POST("/dapodik/test-connection", dapodikConfigCtrl.TestConnection)
 				adminOnly.POST("/dapodik/sync", syncCtrl.SyncDapodik)
+				adminOnly.GET("/dapodik/sync/status", syncCtrl.GetSyncStatus)
 
 				// Semester Management
 				adminOnly.POST("/semesters", semesterCtrl.CreateSemester)

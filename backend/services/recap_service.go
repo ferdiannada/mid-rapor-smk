@@ -61,19 +61,60 @@ func (s *RecapService) CalculateRombelRecap(db *gorm.DB, rombelID string, sem *m
 
 	// 1. Ambil data Rombel
 	var rombel models.Rombel
-	if err := db.Preload("WaliKelas").Where("id = ?", rombelID).First(&rombel).Error; err != nil {
+	if err := db.Preload("WaliKelas", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name, nip_nik") }).
+		Where("id = ?", rombelID).First(&rombel).Error; err != nil {
 		return nil, err
 	}
 
-	// 2. Ambil data Siswa di Rombel
+	// 2. Ambil data Siswa aktif di Rombel
 	var students []models.Student
-	if err := db.Where("rombel_id = ?", rombelID).Order("name ASC").Find(&students).Error; err != nil {
+	if err := db.Where("rombel_id = ? AND is_active = ?", rombelID, true).Order("name ASC").Find(&students).Error; err != nil {
+		return nil, err
+	}
+	activeStudentSet := make(map[string]bool, len(students))
+	for _, st := range students {
+		activeStudentSet[st.ID] = true
+	}
+
+	// 3. Ambil semua Nilai untuk rombel dan semester aktif SEKALI saja (dipakai ulang untuk subject discovery)
+	var grades []models.Grade
+	if err := db.Where("rombel_id = ? AND semester_id = ?", rombelID, sem.ID).Find(&grades).Error; err != nil {
 		return nil, err
 	}
 
-	// 3. Ambil seluruh mata pelajaran rombel (Penugasan Mengajar + Nilai Terinput + Kurikulum Wajib)
+	studentGradeMap := make(map[string]map[string]StudentSubjectGrade)
+	subjectTotalScores := make(map[string]float64)
+	subjectScoreCounts := make(map[string]int)
+	gradedSubjectSet := make(map[string]struct{})
+	gradedSubjectIDs := make([]string, 0)
+
+	for _, g := range grades {
+		if !activeStudentSet[g.StudentID] {
+			continue
+		}
+		if _, ok := studentGradeMap[g.StudentID]; !ok {
+			studentGradeMap[g.StudentID] = make(map[string]StudentSubjectGrade)
+		}
+		studentGradeMap[g.StudentID][g.SubjectID] = StudentSubjectGrade{
+			NilaiAkhir:       g.NilaiAkhir,
+			DeskripsiCapaian: g.DeskripsiCapaian,
+		}
+		if g.SubjectID != "" {
+			if _, seen := gradedSubjectSet[g.SubjectID]; !seen {
+				gradedSubjectSet[g.SubjectID] = struct{}{}
+				gradedSubjectIDs = append(gradedSubjectIDs, g.SubjectID)
+			}
+		}
+
+		if g.NilaiAkhir > 0 {
+			subjectTotalScores[g.SubjectID] += g.NilaiAkhir
+			subjectScoreCounts[g.SubjectID]++
+		}
+	}
+
+	// 4. Ambil seluruh mata pelajaran rombel (reuse gradedSubjectIDs -> 0 duplicate grades query)
 	reportSvc := NewReportService()
-	discoveredSubjects, err := reportSvc.DiscoverRombelSubjects(db, rombel.ID, rombel.Tingkat, sem.ID)
+	discoveredSubjects, err := reportSvc.DiscoverRombelSubjectsWithGradedIDs(db, rombel.ID, rombel.Tingkat, sem.ID, gradedSubjectIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -93,29 +134,6 @@ func (s *RecapService) CalculateRombelRecap(db *gorm.DB, rombelID string, sem *m
 		}
 	}
 
-	// 4. Ambil semua Nilai untuk rombel dan semester aktif
-	var grades []models.Grade
-	db.Where("rombel_id = ? AND semester_id = ?", rombelID, sem.ID).Find(&grades)
-
-	studentGradeMap := make(map[string]map[string]StudentSubjectGrade)
-	subjectTotalScores := make(map[string]float64)
-	subjectScoreCounts := make(map[string]int)
-
-	for _, g := range grades {
-		if _, ok := studentGradeMap[g.StudentID]; !ok {
-			studentGradeMap[g.StudentID] = make(map[string]StudentSubjectGrade)
-		}
-		studentGradeMap[g.StudentID][g.SubjectID] = StudentSubjectGrade{
-			NilaiAkhir:       g.NilaiAkhir,
-			DeskripsiCapaian: g.DeskripsiCapaian,
-		}
-
-		if g.NilaiAkhir > 0 {
-			subjectTotalScores[g.SubjectID] += g.NilaiAkhir
-			subjectScoreCounts[g.SubjectID]++
-		}
-	}
-
 	// 5. Hitung rata-rata kelas per mata pelajaran
 	var subjects []SubjectRecapItem
 	for _, sid := range subjectOrder {
@@ -126,10 +144,9 @@ func (s *RecapService) CalculateRombelRecap(db *gorm.DB, rombelID string, sem *m
 		subjects = append(subjects, item)
 	}
 
-	// 6. Urutkan kolom rekap sesuai urutan kelompok mapel, lalu urutan mapel
-	var sGroups []models.SubjectGroup
+	// 6. Urutkan kolom rekap sesuai urutan kelompok mapel dari cache, lalu urutan mapel
 	groupOrderMap := make(map[string]int)
-	if err := db.Order("urutan ASC, kode ASC").Find(&sGroups).Error; err == nil {
+	if sGroups, err := GetCachedSubjectGroups(db); err == nil {
 		for i, sg := range sGroups {
 			orderVal := sg.Urutan
 			if orderVal <= 0 {

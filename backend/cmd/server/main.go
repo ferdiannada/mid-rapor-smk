@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm/clause"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
 	"rapor-smk-backend/routes"
+	"rapor-smk-backend/services"
 )
 
 func main() {
@@ -73,6 +75,10 @@ func main() {
 		log.Fatalf("Server dipaksa berhenti: %v", err)
 	}
 
+	services.ShutdownChromePool()
+	config.CloseDB()
+	config.CloseRedis()
+
 	log.Println("Server berhasil dimatikan dengan aman tanpa memutus transaksi aktif.")
 }
 
@@ -103,9 +109,10 @@ func seedAdminUser() {
 			UpdatedAt:           time.Now(),
 		}
 
-		if err := db.Create(&admin).Error; err != nil {
-			log.Printf("Warning: Gagal membuat admin default: %v", err)
-		} else {
+		res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&admin)
+		if res.Error != nil {
+			log.Printf("Warning: Gagal membuat admin default: %v", res.Error)
+		} else if res.RowsAffected > 0 {
 			log.Println("Admin default berhasil dibuat: NIP/NIK='admin' atau Email='admin@smk.sch.id', Password='admin123'")
 		}
 	}
@@ -117,10 +124,11 @@ func seedSchoolProfile() {
 		return
 	}
 
-	_ = db.AutoMigrate(&models.SchoolProfile{})
-
 	var count int64
-	db.Model(&models.SchoolProfile{}).Count(&count)
+	if err := db.Model(&models.SchoolProfile{}).Count(&count).Error; err != nil {
+		log.Printf("Warning: Gagal memeriksa profil sekolah default: %v", err)
+		return
+	}
 	if count == 0 {
 		defaultProfile := models.SchoolProfile{
 			ID:                "default",
@@ -139,9 +147,10 @@ func seedSchoolProfile() {
 			CreatedAt:         time.Now(),
 			UpdatedAt:         time.Now(),
 		}
-		if err := db.Create(&defaultProfile).Error; err != nil {
-			log.Printf("Warning: Gagal seed profil sekolah default: %v", err)
-		} else {
+		res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&defaultProfile)
+		if res.Error != nil {
+			log.Printf("Warning: Gagal seed profil sekolah default: %v", res.Error)
+		} else if res.RowsAffected > 0 {
 			log.Println("Profil identitas sekolah default berhasil dibuat.")
 		}
 	}

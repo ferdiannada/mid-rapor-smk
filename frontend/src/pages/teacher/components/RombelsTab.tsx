@@ -9,6 +9,7 @@ import {
 import { Rombel, TeacherItem } from '../../../types';
 import { PaginationBar } from '../../../components/common/PaginationBar';
 import { getInitials } from '../../../utils/formatters';
+import { useDebouncedValue } from '../../../hooks/useDebouncedValue';
 
 interface RombelsTabProps {
   rombels: Rombel[];
@@ -24,10 +25,19 @@ export const RombelsTab: React.FC<RombelsTabProps> = ({
   onAssignWali,
 }) => {
   const [rombelSearch, setRombelSearch] = useState('');
+  const debouncedRombelSearch = useDebouncedValue(rombelSearch, 200);
   const [rombelTingkatFilter, setRombelTingkatFilter] = useState('all');
   const [rombelWaliFilter, setRombelWaliFilter] = useState<'all' | 'assigned' | 'unassigned'>('all');
   const [rombelPage, setRombelPage] = useState(1);
   const [rombelPageSize, setRombelPageSize] = useState(12);
+
+  const teacherById = useMemo(() => {
+    const map = new Map<string, TeacherItem>();
+    for (let i = 0; i < teachers.length; i += 1) {
+      map.set(teachers[i].id, teachers[i]);
+    }
+    return map;
+  }, [teachers]);
 
   const isRombelFiltered =
     Boolean(rombelSearch.trim()) ||
@@ -42,8 +52,8 @@ export const RombelsTab: React.FC<RombelsTabProps> = ({
   };
 
   const filteredRombels = useMemo(() => {
+    const search = debouncedRombelSearch.toLowerCase().trim();
     return rombels.filter((r) => {
-      const search = rombelSearch.toLowerCase().trim();
       const matchSearch =
         !search ||
         r.name.toLowerCase().includes(search) ||
@@ -60,7 +70,7 @@ export const RombelsTab: React.FC<RombelsTabProps> = ({
 
       return matchSearch && matchTingkat && matchWali;
     });
-  }, [rombels, rombelSearch, rombelTingkatFilter, rombelWaliFilter]);
+  }, [rombels, debouncedRombelSearch, rombelTingkatFilter, rombelWaliFilter]);
 
   const rombelTotalPages = useMemo(() => {
     if (rombelPageSize <= 0) return 1;
@@ -180,7 +190,7 @@ export const RombelsTab: React.FC<RombelsTabProps> = ({
         <div className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {paginatedRombels.map((rombel) => {
-              const wali = teachers.find((t) => t.id === rombel.wali_kelas_id) || rombel.wali_kelas;
+              const wali = (rombel.wali_kelas_id ? teacherById.get(rombel.wali_kelas_id) : undefined) || rombel.wali_kelas;
               const hasWali = Boolean(wali);
 
               return (

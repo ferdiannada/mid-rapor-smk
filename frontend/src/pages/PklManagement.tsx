@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useId } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useId, useRef } from 'react';
 import {
   Briefcase,
   Building2,
@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { pklService } from '../services/pkl.service';
+import { isAbortError } from '../services/api';
 import {
   K3Assignment,
   PklDudika,
@@ -28,6 +29,7 @@ import {
 } from '../types';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
 import { Skeleton } from '../components/common/Skeleton';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 type ActiveTab = 'groups' | 'dudikas' | 'tps' | 'monitoring' | 'k3';
 
@@ -47,6 +49,14 @@ export const PklManagement: React.FC = () => {
 
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [deletingKey, setDeletingKey] = useState<string | null>(null);
+  const deletingKeyRef = useRef<string | null>(null);
+  const groupsAbortRef = useRef<AbortController | null>(null);
+  const groupsFetchIdRef = useRef<number>(0);
+  const tpsAbortRef = useRef<AbortController | null>(null);
+  const tpsFetchIdRef = useRef<number>(0);
+  const studentsAbortRef = useRef<AbortController | null>(null);
+  const studentsFetchIdRef = useRef<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [groupSearch, setGroupSearch] = useState('');
@@ -110,49 +120,67 @@ export const PklManagement: React.FC = () => {
     setTimeout(() => setSuccessMsg(null), 5000);
   };
 
+  useEffect(() => {
+    return () => {
+      groupsAbortRef.current?.abort();
+      tpsAbortRef.current?.abort();
+      studentsAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadBaseData = useCallback(async () => {
     setIsLoading(true);
     setErrorMsg(null);
     try {
-      const [jRes, tRes, dRes] = await Promise.all([
+      const [jRes, tRes, dRes, k3Res] = await Promise.all([
         pklService.getAvailableJurusans(),
         pklService.getPklTeachers(),
         pklService.listDudikas(),
+        isAdmin ? pklService.getK3Assignments() : Promise.resolve(null),
       ]);
       const jList = jRes.jurusans || [];
       setJurusans(jList);
       setTeachers(tRes.teachers || []);
       setDudikas(dRes.dudikas || []);
 
-      if (!isAdmin && jList.length > 0 && !selectedJurusan) {
-        setSelectedJurusan(jList[0]);
+      if (!isAdmin && jList.length > 0) {
+        setSelectedJurusan((prev) => prev || jList[0]);
       }
 
-      if (isAdmin) {
-        const k3Res = await pklService.getK3Assignments();
+      if (k3Res) {
         setK3Assignments(k3Res.k3_assignments || []);
       }
     } catch (err: any) {
-      setErrorMsg(err.message || 'Gagal memuat data awal modul PKL');
+      if (!isAbortError(err)) {
+        setErrorMsg(err.message || 'Gagal memuat data awal modul PKL');
+      }
     } finally {
       setIsLoading(false);
     }
-  }, [isAdmin, selectedJurusan]);
+  }, [isAdmin]);
 
   useEffect(() => {
     loadBaseData();
   }, [loadBaseData]);
 
   const loadGroupsAndMonitoring = useCallback(async () => {
+    groupsAbortRef.current?.abort();
+    const controller = new AbortController();
+    groupsAbortRef.current = controller;
+    const fetchId = ++groupsFetchIdRef.current;
+
     try {
       const [gRes, mRes] = await Promise.all([
-        pklService.listGroups(selectedJurusan ? { jurusan_kode: selectedJurusan } : undefined),
-        pklService.getMonitoring(selectedJurusan || undefined),
+        pklService.listGroups(selectedJurusan ? { jurusan_kode: selectedJurusan } : undefined, controller.signal),
+        pklService.getMonitoring(selectedJurusan || undefined, controller.signal),
       ]);
+      if (controller.signal.aborted || groupsFetchIdRef.current !== fetchId) return;
       setGroups(gRes.groups || []);
       setMonitoring(mRes);
     } catch (err: any) {
-      setErrorMsg(err.message || 'Gagal memuat kelompok PKL');
+      if (!isAbortError(err) && groupsFetchIdRef.current === fetchId) {
+        setErrorMsg(err.message || 'Gagal memuat kelompok PKL');
+      }
     }
   }, [selectedJurusan]);
 
@@ -166,14 +194,24 @@ export const PklManagement: React.FC = () => {
 
   const loadTps = useCallback(async () => {
     if (!activeTpJurusan) {
+      tpsAbortRef.current?.abort();
       setTps([]);
       return;
     }
+
+    tpsAbortRef.current?.abort();
+    const controller = new AbortController();
+    tpsAbortRef.current = controller;
+    const fetchId = ++tpsFetchIdRef.current;
+
     try {
-      const res = await pklService.listLearningObjectives(activeTpJurusan);
+      const res = await pklService.listLearningObjectives(activeTpJurusan, controller.signal);
+      if (controller.signal.aborted || tpsFetchIdRef.current !== fetchId) return;
       setTps(res.learning_objectives || []);
     } catch (err: any) {
-      setErrorMsg(err.message || 'Gagal memuat Tujuan Pembelajaran PKL');
+      if (!isAbortError(err) && tpsFetchIdRef.current === fetchId) {
+        setErrorMsg(err.message || 'Gagal memuat Tujuan Pembelajaran PKL');
+      }
     }
   }, [activeTpJurusan]);
 
@@ -186,21 +224,36 @@ export const PklManagement: React.FC = () => {
   const loadAvailableStudentsForModal = useCallback(
     async (jurusan: string, excludeGroupId?: string, allTingkat?: boolean) => {
       if (!jurusan) {
+        studentsAbortRef.current?.abort();
         setAvailableStudents([]);
         return;
       }
+
+      studentsAbortRef.current?.abort();
+      const controller = new AbortController();
+      studentsAbortRef.current = controller;
+      const fetchId = ++studentsFetchIdRef.current;
+
       setLoadingStudents(true);
       try {
-        const res = await pklService.getAvailableStudents({
-          jurusan_kode: jurusan,
-          exclude_group_id: excludeGroupId,
-          all_tingkat: allTingkat,
-        });
+        const res = await pklService.getAvailableStudents(
+          {
+            jurusan_kode: jurusan,
+            exclude_group_id: excludeGroupId,
+            all_tingkat: allTingkat,
+          },
+          controller.signal
+        );
+        if (controller.signal.aborted || studentsFetchIdRef.current !== fetchId) return;
         setAvailableStudents(res.students || []);
       } catch (err: any) {
-        setErrorMsg(err.message || 'Gagal memuat daftar siswa jurusan');
+        if (!isAbortError(err) && studentsFetchIdRef.current === fetchId) {
+          setErrorMsg(err.message || 'Gagal memuat daftar siswa jurusan');
+        }
       } finally {
-        setLoadingStudents(false);
+        if (studentsFetchIdRef.current === fetchId) {
+          setLoadingStudents(false);
+        }
       }
     },
     []
@@ -209,6 +262,8 @@ export const PklManagement: React.FC = () => {
   useEffect(() => {
     if (isGroupModalOpen && formJurusan) {
       loadAvailableStudentsForModal(formJurusan, editingGroup?.id, includeAllTingkat);
+    } else if (!isGroupModalOpen) {
+      studentsAbortRef.current?.abort();
     }
   }, [isGroupModalOpen, formJurusan, editingGroup, includeAllTingkat, loadAvailableStudentsForModal]);
 
@@ -312,13 +367,20 @@ export const PklManagement: React.FC = () => {
   };
 
   const handleDeleteGroup = async (grp: PklGroup) => {
+    if (deletingKeyRef.current !== null) return;
     if (!window.confirm(`Hapus kelompok PKL di ${grp.dudika?.nama || 'DUDIKA ini'}?`)) return;
+    const key = `group:${grp.id}`;
+    deletingKeyRef.current = key;
+    setDeletingKey(key);
     try {
       const res = await pklService.deleteGroup(grp.id);
       flashSuccess(res.message);
       await loadGroupsAndMonitoring();
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal menghapus kelompok PKL');
+    } finally {
+      deletingKeyRef.current = null;
+      setDeletingKey(null);
     }
   };
 
@@ -372,7 +434,11 @@ export const PklManagement: React.FC = () => {
   };
 
   const handleDeleteDudika = async (d: PklDudika) => {
+    if (deletingKeyRef.current !== null) return;
     if (!window.confirm(`Hapus master DUDIKA "${d.nama}"?`)) return;
+    const key = `dudika:${d.id}`;
+    deletingKeyRef.current = key;
+    setDeletingKey(key);
     try {
       const res = await pklService.deleteDudika(d.id);
       flashSuccess(res.message);
@@ -380,6 +446,9 @@ export const PklManagement: React.FC = () => {
       setDudikas(dRes.dudikas || []);
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal menghapus DUDIKA');
+    } finally {
+      deletingKeyRef.current = null;
+      setDeletingKey(null);
     }
   };
 
@@ -429,13 +498,20 @@ export const PklManagement: React.FC = () => {
   };
 
   const handleDeleteTp = async (tp: PklLearningObjective) => {
+    if (deletingKeyRef.current !== null) return;
     if (!window.confirm(`Hapus TP "${tp.kode_tp}: ${tp.elemen}"?`)) return;
+    const key = `tp:${tp.id}`;
+    deletingKeyRef.current = key;
+    setDeletingKey(key);
     try {
       const res = await pklService.deleteLearningObjective(tp.id);
       flashSuccess(res.message);
       await loadTps();
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal menghapus TP PKL');
+    } finally {
+      deletingKeyRef.current = null;
+      setDeletingKey(null);
     }
   };
 
@@ -468,7 +544,11 @@ export const PklManagement: React.FC = () => {
   };
 
   const handleDeleteK3 = async (item: K3Assignment) => {
+    if (deletingKeyRef.current !== null) return;
     if (!window.confirm(`Hapus jabatan K3 ${item.jurusan_kode} dari ${item.guru?.name || 'guru ini'}?`)) return;
+    const key = `k3:${item.id}`;
+    deletingKeyRef.current = key;
+    setDeletingKey(key);
     try {
       const res = await pklService.deleteK3Assignment(item.id);
       flashSuccess(res.message);
@@ -476,6 +556,9 @@ export const PklManagement: React.FC = () => {
       setK3Assignments(k3Res.k3_assignments || []);
     } catch (err: any) {
       setErrorMsg(err.message || 'Gagal menghapus penugasan K3');
+    } finally {
+      deletingKeyRef.current = null;
+      setDeletingKey(null);
     }
   };
 
@@ -488,9 +571,15 @@ export const PklManagement: React.FC = () => {
     }
   };
 
+  const debouncedGroupSearch = useDebouncedValue(groupSearch, 200);
+  const debouncedDudikaSearch = useDebouncedValue(dudikaSearch, 200);
+  const debouncedStudentModalSearch = useDebouncedValue(studentModalSearch, 200);
+
+  const selectedStudentIdSet = useMemo(() => new Set(selectedStudentIds), [selectedStudentIds]);
+
   const filteredGroups = useMemo(() => {
-    if (!groupSearch.trim()) return groups;
-    const q = groupSearch.toLowerCase();
+    const q = debouncedGroupSearch.trim().toLowerCase();
+    if (!q) return groups;
     return groups.filter(
       (g) =>
         g.dudika?.nama.toLowerCase().includes(q) ||
@@ -499,22 +588,22 @@ export const PklManagement: React.FC = () => {
         g.jurusan_kode.toLowerCase().includes(q) ||
         g.members?.some((m) => m.student?.name.toLowerCase().includes(q))
     );
-  }, [groups, groupSearch]);
+  }, [groups, debouncedGroupSearch]);
 
   const filteredDudikas = useMemo(() => {
-    if (!dudikaSearch.trim()) return dudikas;
-    const q = dudikaSearch.toLowerCase();
+    const q = debouncedDudikaSearch.trim().toLowerCase();
+    if (!q) return dudikas;
     return dudikas.filter(
       (d) =>
         d.nama.toLowerCase().includes(q) ||
         d.alamat.toLowerCase().includes(q) ||
         d.bidang_usaha.toLowerCase().includes(q)
     );
-  }, [dudikas, dudikaSearch]);
+  }, [dudikas, debouncedDudikaSearch]);
 
   const filteredModalStudents = useMemo(() => {
-    if (!studentModalSearch.trim()) return availableStudents;
-    const q = studentModalSearch.toLowerCase();
+    const q = debouncedStudentModalSearch.trim().toLowerCase();
+    if (!q) return availableStudents;
     return availableStudents.filter(
       (s) =>
         s.name.toLowerCase().includes(q) ||
@@ -522,7 +611,7 @@ export const PklManagement: React.FC = () => {
         s.nisn?.includes(q) ||
         s.nis?.includes(q)
     );
-  }, [availableStudents, studentModalSearch]);
+  }, [availableStudents, debouncedStudentModalSearch]);
 
   if (isLoading) {
     return (
@@ -779,11 +868,12 @@ export const PklManagement: React.FC = () => {
                       <M3Button
                         variant="text"
                         size="sm"
+                        disabled={deletingKey !== null}
                         onClick={() => handleDeleteGroup(grp)}
                         className="text-rose-700 hover:bg-rose-50"
                         icon={<Trash2 className="w-3.5 h-3.5" />}
                       >
-                        Hapus
+                        {deletingKey === `group:${grp.id}` ? 'Menghapus...' : 'Hapus'}
                       </M3Button>
                     </div>
                   </M3Card>
@@ -857,8 +947,9 @@ export const PklManagement: React.FC = () => {
                         </button>
                         <button
                           type="button"
+                          disabled={deletingKey !== null}
                           onClick={() => handleDeleteDudika(d)}
-                          className="p-2 rounded-lg text-rose-700 hover:bg-rose-50 min-h-[36px] min-w-[36px] inline-flex items-center justify-center cursor-pointer ml-1"
+                          className="p-2 rounded-lg text-rose-700 hover:bg-rose-50 disabled:opacity-40 disabled:cursor-not-allowed min-h-[36px] min-w-[36px] inline-flex items-center justify-center cursor-pointer ml-1"
                           aria-label={`Hapus ${d.nama}`}
                         >
                           <Trash2 className="w-4 h-4" />
@@ -935,8 +1026,9 @@ export const PklManagement: React.FC = () => {
                         </button>
                         <button
                           type="button"
+                          disabled={deletingKey !== null}
                           onClick={() => handleDeleteTp(tp)}
-                          className="p-2 rounded-lg text-rose-700 hover:bg-rose-50 min-h-[36px] min-w-[36px] inline-flex items-center justify-center cursor-pointer ml-1"
+                          className="p-2 rounded-lg text-rose-700 hover:bg-rose-50 disabled:opacity-40 disabled:cursor-not-allowed min-h-[36px] min-w-[36px] inline-flex items-center justify-center cursor-pointer ml-1"
                           aria-label={`Hapus ${tp.kode_tp}`}
                         >
                           <Trash2 className="w-4 h-4" />
@@ -1071,11 +1163,12 @@ export const PklManagement: React.FC = () => {
                         <M3Button
                           variant="text"
                           size="sm"
+                          disabled={deletingKey !== null}
                           onClick={() => handleDeleteK3(item)}
                           className="text-rose-700 hover:bg-rose-50"
                           icon={<Trash2 className="w-3.5 h-3.5" />}
                         >
-                          Cabut
+                          {deletingKey === `k3:${item.id}` ? 'Mencabut...' : 'Cabut'}
                         </M3Button>
                       </td>
                     </tr>
@@ -1262,7 +1355,7 @@ export const PklManagement: React.FC = () => {
                 </div>
               ) : (
                 filteredModalStudents.map((st) => {
-                  const checked = selectedStudentIds.includes(st.id);
+                  const checked = selectedStudentIdSet.has(st.id);
                   const locked = st.is_placed;
                   return (
                     <label

@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { pklService } from '../services/pkl.service';
+import { isAbortError } from '../services/api';
 import { Rombel, Student, PklStudentReportData } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Button, M3Card, M3TextField } from '../components/m3';
@@ -64,28 +65,33 @@ export const PklReports: React.FC = () => {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    const controller = new AbortController();
     const fetchRombels = async () => {
       try {
-        const res = await pklService.getReportRombels();
+        const res = await pklService.getReportRombels(undefined, controller.signal);
+        if (controller.signal.aborted) return;
         const list = res.rombels || [];
         setRombels(list);
         if (list.length > 0) {
-          setSelectedRombelId(list[0].id);
+          setSelectedRombelId((prev) => (prev && list.some((r) => r.id === prev) ? prev : list[0].id));
         }
       } catch (err: any) {
-        setError(err.message || 'Gagal memuat daftar rombel Rapor PKL');
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          setError(err.message || 'Gagal memuat daftar rombel Rapor PKL');
+        }
       }
     };
     fetchRombels();
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
     if (!selectedRombelId) return;
-    let cancelled = false;
+    const controller = new AbortController();
     const fetchStudents = async () => {
       try {
-        const res = await pklService.getReportRombelStudents(selectedRombelId);
-        if (cancelled) return;
+        const res = await pklService.getReportRombelStudents(selectedRombelId, undefined, controller.signal);
+        if (controller.signal.aborted) return;
         const stList = res.students || [];
         setStudents(stList);
         if (stList.length > 0) {
@@ -95,12 +101,14 @@ export const PklReports: React.FC = () => {
           setReportData(null);
         }
       } catch (err: any) {
-        if (!cancelled) setError(err.message || 'Gagal memuat siswa rombel');
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          setError(err.message || 'Gagal memuat siswa rombel');
+        }
       }
     };
     fetchStudents();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedRombelId]);
 
@@ -109,25 +117,25 @@ export const PklReports: React.FC = () => {
       setReportData(null);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     const fetchPreview = async () => {
       setLoadingReport(true);
       setError(null);
       try {
-        const res = await pklService.getStudentReportPreview(selectedStudentId);
-        if (!cancelled) setReportData(res.report);
+        const res = await pklService.getStudentReportPreview(selectedStudentId, undefined, controller.signal);
+        if (!controller.signal.aborted) setReportData(res.report);
       } catch (err: any) {
-        if (!cancelled) {
+        if (!isAbortError(err) && !controller.signal.aborted) {
           setReportData(null);
           setError(err.message || 'Gagal memuat pratinjau Rapor PKL');
         }
       } finally {
-        if (!cancelled) setLoadingReport(false);
+        if (!controller.signal.aborted) setLoadingReport(false);
       }
     };
     fetchPreview();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedStudentId]);
 

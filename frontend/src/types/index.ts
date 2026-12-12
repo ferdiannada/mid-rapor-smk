@@ -150,7 +150,7 @@ export interface SyncCategoryStat {
 }
 
 export interface SyncSummary {
-  status: 'success' | 'error';
+  status: 'success' | 'partial' | 'error';
   duration_ms: number;
   mock_data_detected: boolean;
   summary: {
@@ -164,12 +164,35 @@ export interface SyncSummary {
   message?: string;
 }
 
+export interface DapodikSyncJobStatus {
+  job_id: string;
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  stage?: string;
+  message?: string;
+  started_at?: string;
+  finished_at?: string;
+  updated_at?: string;
+  triggered_by?: string;
+  dry_run?: boolean;
+  summary?: SyncSummary | null;
+  error?: string;
+}
+
+export interface DapodikSyncAcceptedResponse {
+  status: 'accepted';
+  message: string;
+  job_id: string;
+  job: DapodikSyncJobStatus;
+}
+
 export interface SyncOptions {
   sync_gtk: boolean;
   sync_rombel: boolean;
   sync_siswa: boolean;
   sync_pembelajaran: boolean;
   dry_run: boolean;
+  preserve_manual_overrides?: boolean;
+  purge_mock?: boolean;
 }
 
 // ==================== Phase 3 Types ====================

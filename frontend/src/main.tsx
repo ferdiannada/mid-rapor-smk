@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
 import { registerSW } from 'virtual:pwa-register'
+import { notifyPwaUpdateAvailable, registerPwaUpdateHandler } from './services/pwa'
 
 // Tangani preload error ketika hash bundle berubah setelah deployment baru
 window.addEventListener('vite:preloadError', () => {
@@ -15,8 +16,14 @@ window.addEventListener('vite:preloadError', () => {
   }
 })
 
-// Registrasi Service Worker untuk kapabilitas PWA & offline cache
-registerSW({ immediate: true })
+// Registrasi Service Worker mode prompt agar pembaruan tidak memotong pengisian nilai aktif
+const updateSW = registerSW({
+  immediate: true,
+  onNeedRefresh() {
+    notifyPwaUpdateAvailable()
+  },
+})
+registerPwaUpdateHandler(updateSW)
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

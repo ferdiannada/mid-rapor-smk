@@ -44,36 +44,42 @@ export const masterService = {
   },
 
   // Rombels & Students
-  async getRombels(): Promise<{ rombels: Rombel[] }> {
-    return api.get<{ rombels: Rombel[] }>('/rombels');
+  async getRombels(signal?: AbortSignal): Promise<{ rombels: Rombel[] }> {
+    return api.get<{ rombels: Rombel[] }>('/rombels', { signal });
   },
 
   async getRombelStudents(
     rombelId: string,
-    includeInactive = false
+    includeInactive = false,
+    signal?: AbortSignal
   ): Promise<{
     rombel: Rombel;
     students: Student[];
     count: number;
   }> {
-    return api.get(`/rombels/${rombelId}/students${includeInactive ? '?include_inactive=true' : ''}`);
+    return api.get(`/rombels/${rombelId}/students${includeInactive ? '?include_inactive=true' : ''}`, { signal });
   },
 
   // Subjects & Assignments
-  async getSubjects(): Promise<{ subjects: Subject[] }> {
-    return api.get<{ subjects: Subject[] }>('/subjects');
+  async getSubjects(signal?: AbortSignal): Promise<{ subjects: Subject[] }> {
+    return api.get<{ subjects: Subject[] }>('/subjects', { signal });
   },
 
-  async getTeachingAssignments(): Promise<{ assignments: TeachingAssignment[] }> {
-    return api.get<{ assignments: TeachingAssignment[] }>('/teaching-assignments');
+  async getTeachingAssignments(signal?: AbortSignal): Promise<{ assignments: TeachingAssignment[] }> {
+    return api.get<{ assignments: TeachingAssignment[] }>('/teaching-assignments', { signal });
   },
 
-  async getMyTeachingAssignments(): Promise<{ assignments: TeachingAssignment[] }> {
-    return api.get<{ assignments: TeachingAssignment[] }>('/teaching-assignments/my');
+  async getMyTeachingAssignments(signal?: AbortSignal): Promise<{ assignments: TeachingAssignment[] }> {
+    return api.get<{ assignments: TeachingAssignment[] }>('/teaching-assignments/my', { signal });
   },
 
   // Learning Objectives (TP)
-  async getLearningObjectives(subjectId: string, guruId?: string, tingkat?: number): Promise<{
+  async getLearningObjectives(
+    subjectId: string,
+    guruId?: string,
+    tingkat?: number,
+    signal?: AbortSignal
+  ): Promise<{
     learning_objectives: LearningObjective[];
     count: number;
   }> {
@@ -81,7 +87,7 @@ export const masterService = {
     if (guruId) params.append('guru_id', guruId);
     if (tingkat && tingkat > 0) params.append('tingkat', String(tingkat));
     const query = params.toString() ? `?${params.toString()}` : '';
-    return api.get(`/subjects/${subjectId}/learning-objectives${query}`);
+    return api.get(`/subjects/${subjectId}/learning-objectives${query}`, { signal });
   },
 
   async createLearningObjective(

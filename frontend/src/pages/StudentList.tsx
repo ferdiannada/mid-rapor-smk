@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Users,
   Search,
@@ -16,11 +16,13 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
+import { isAbortError } from '../services/api';
 import { Rombel, Student } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Card, M3Button, M3Chip, M3TextField, M3Dialog } from '../components/m3';
 import { Skeleton } from '../components/common/Skeleton';
 import { PaginationBar } from '../components/common/PaginationBar';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 export const StudentList: React.FC = () => {
   const { user } = useAuth();
@@ -63,22 +65,36 @@ export const StudentList: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const studentsFetchIdRef = useRef<number>(0);
+  const studentsAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      studentsAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadRombels = useCallback(async () => {
     setIsLoadingRombels(true);
     try {
       const res = await masterService.getRombels();
       const list = res.rombels || [];
       setRombels(list);
-      if (list.length > 0 && !selectedRombelId) {
-        const firstWithStudents = list.find((r) => (r.student_count || 0) > 0);
-        setSelectedRombelId(firstWithStudents ? firstWithStudents.id : list[0].id);
+      if (list.length > 0) {
+        setSelectedRombelId((prev) => {
+          if (prev) return prev;
+          const firstWithStudents = list.find((r) => (r.student_count || 0) > 0);
+          return firstWithStudents ? firstWithStudents.id : list[0].id;
+        });
       }
     } catch (err: unknown) {
-      console.error(err);
+      if (!isAbortError(err)) {
+        console.error(err);
+      }
     } finally {
       setIsLoadingRombels(false);
     }
-  }, [selectedRombelId]);
+  }, []);
 
   // Load rombels on mount
   useEffect(() => {
@@ -86,15 +102,25 @@ export const StudentList: React.FC = () => {
   }, [loadRombels]);
 
   const loadStudents = useCallback(async (rombelId: string, withInactive: boolean) => {
+    studentsAbortRef.current?.abort();
+    const controller = new AbortController();
+    studentsAbortRef.current = controller;
+    const fetchId = ++studentsFetchIdRef.current;
+
     setIsLoadingStudents(true);
     try {
-      const res = await masterService.getRombelStudents(rombelId, withInactive);
+      const res = await masterService.getRombelStudents(rombelId, withInactive, controller.signal);
+      if (controller.signal.aborted || studentsFetchIdRef.current !== fetchId) return;
       setStudents(res.students || []);
       setActiveRombel(res.rombel || null);
     } catch (err: unknown) {
-      console.error(err);
+      if (!isAbortError(err) && studentsFetchIdRef.current === fetchId) {
+        console.error(err);
+      }
     } finally {
-      setIsLoadingStudents(false);
+      if (studentsFetchIdRef.current === fetchId) {
+        setIsLoadingStudents(false);
+      }
     }
   }, []);
 
@@ -156,12 +182,15 @@ export const StudentList: React.FC = () => {
     }
   };
 
+  const debouncedSearchTerm = useDebouncedValue(searchTerm, 200);
+
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchTerm, selectedRombelId, includeInactive, itemsPerPage]);
+  }, [debouncedSearchTerm, selectedRombelId, includeInactive, itemsPerPage]);
 
   const filteredStudents = useMemo(() => {
-    const term = searchTerm.toLowerCase();
+    const term = debouncedSearchTerm.trim().toLowerCase();
+    if (!term) return students;
     return students.filter((s) => {
       return (
         s.name.toLowerCase().includes(term) ||
@@ -169,7 +198,7 @@ export const StudentList: React.FC = () => {
         (s.nis && s.nis.includes(term))
       );
     });
-  }, [students, searchTerm]);
+  }, [students, debouncedSearchTerm]);
 
   const totalItems = filteredStudents.length;
   const totalPages = itemsPerPage > 0 ? Math.ceil(totalItems / itemsPerPage) : 1;

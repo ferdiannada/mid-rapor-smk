@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/utils"
 )
 
 // -------------------------------------------------------------
@@ -27,7 +29,7 @@ func (ctrl *AdminMasterController) SetWaliKelas(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	var rombel models.Rombel
 	if err := db.First(&rombel, "id = ?", rombelID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Rombel tidak ditemukan"})
@@ -44,9 +46,7 @@ func (ctrl *AdminMasterController) SetWaliKelas(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal mengosongkan Wali Kelas: " + err.Error()})
 			return
 		}
-		if config.RDB != nil {
-			_ = config.RDB.Del(config.RedisCtx, "master:rombels").Err()
-		}
+		utils.InvalidateRombelCaches()
 		rombel.WaliKelasID = ""
 		c.JSON(http.StatusOK, gin.H{
 			"status":  "success",
@@ -57,23 +57,31 @@ func (ctrl *AdminMasterController) SetWaliKelas(c *gin.Context) {
 	}
 
 	var guru models.User
-	if err := db.First(&guru, "id = ?", trimmedWali).Error; err != nil {
+	if err := db.Select("id").First(&guru, "id = ?", trimmedWali).Error; err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Guru yang dipilih tidak ditemukan"})
+		return
+	}
+
+	now := time.Now()
+	res := db.Model(&models.Rombel{}).Where("id = ?", rombelID).Updates(map[string]interface{}{
+		"wali_kelas_id":      trimmedWali,
+		"is_manual_override": true,
+		"updated_at":         now,
+	})
+	if res.Error != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal memperbarui Wali Kelas: " + res.Error.Error()})
+		return
+	}
+	if res.RowsAffected == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Rombel tidak ditemukan"})
 		return
 	}
 
 	rombel.WaliKelasID = trimmedWali
 	rombel.IsManualOverride = true
-	rombel.UpdatedAt = time.Now()
+	rombel.UpdatedAt = now
 
-	if err := db.Save(&rombel).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal memperbarui Wali Kelas: " + err.Error()})
-		return
-	}
-
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "master:rombels").Err()
-	}
+	utils.InvalidateRombelCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -95,14 +103,16 @@ func (ctrl *AdminMasterController) CreateRombel(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	now := time.Now()
-	rombelID := fmt.Sprintf("rombel-%s", strings.ToLower(strings.ReplaceAll(strings.TrimSpace(input.Name), " ", "-")))
+	// Use dedicated manual-rombel-<uuid> prefix so manual rombels never collide on name
+	// and can never be targeted by mock-data cleanup predicates.
+	rombelID := fmt.Sprintf("manual-rombel-%s", uuid.NewString())
 
 	trimmedWali := strings.TrimSpace(input.WaliKelasID)
 	if trimmedWali != "" {
 		var guru models.User
-		if err := db.First(&guru, "id = ?", trimmedWali).Error; err != nil {
+		if err := db.Select("id").First(&guru, "id = ?", trimmedWali).Error; err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Guru wali kelas yang dipilih tidak ditemukan"})
 			return
 		}
@@ -126,13 +136,15 @@ func (ctrl *AdminMasterController) CreateRombel(c *gin.Context) {
 	}
 
 	if err != nil {
+		if utils.IsForeignKeyViolation(err) {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Guru wali kelas yang dipilih tidak valid"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal membuat rombel baru: " + err.Error()})
 		return
 	}
 
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "master:rombels", "dashboard:stats").Err()
-	}
+	utils.InvalidateRombelCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",

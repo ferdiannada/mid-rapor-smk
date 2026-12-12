@@ -1,15 +1,20 @@
 package controllers
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/utils"
 )
 
 type SemesterController struct{}
@@ -19,9 +24,15 @@ func NewSemesterController() *SemesterController {
 }
 
 func (ctrl *SemesterController) ListSemesters(c *gin.Context) {
-	db := config.DB
-	var semesters []models.Semester
-	if err := db.Order("created_at DESC").Find(&semesters).Error; err != nil {
+	semesters, _, err := utils.CacheGetOrLoadCtx(c.Request.Context(), utils.CacheKeySemestersList, 5*time.Minute, func(ctx context.Context) ([]models.Semester, error) {
+		loadDB := config.DB.WithContext(ctx)
+		var list []models.Semester
+		if err := loadDB.Order("created_at DESC").Find(&list).Error; err != nil {
+			return nil, err
+		}
+		return list, nil
+	})
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
 			"message": "Gagal mengambil daftar semester",
@@ -57,10 +68,10 @@ func (ctrl *SemesterController) CreateSemester(c *gin.Context) {
 		jenisRapor = "mid"
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	newSemester := models.Semester{
 		ID:          uuid.NewString(),
-		TahunAjaran: input.TahunAjaran,
+		TahunAjaran: strings.TrimSpace(input.TahunAjaran),
 		Semester:    input.Semester,
 		JenisRapor:  jenisRapor,
 		IsActive:    input.IsActive,
@@ -69,6 +80,10 @@ func (ctrl *SemesterController) CreateSemester(c *gin.Context) {
 	}
 
 	err := db.Transaction(func(tx *gorm.DB) error {
+		// Serialize semester activation/creation to prevent partial unique index race (SQLSTATE 23505)
+		if err := utils.AcquireAdvisoryXactLock(tx, "semester:active"); err != nil {
+			return err
+		}
 		if input.IsActive {
 			if err := tx.Model(&models.Semester{}).Where("is_active = ?", true).Update("is_active", false).Error; err != nil {
 				return err
@@ -78,6 +93,13 @@ func (ctrl *SemesterController) CreateSemester(c *gin.Context) {
 	})
 
 	if err != nil {
+		if utils.IsUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{
+				"status":  "error",
+				"message": "Semester untuk tahun ajaran, semester, dan jenis rapor tersebut sudah terdaftar",
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
 			"message": "Gagal membuat semester baru",
@@ -85,9 +107,7 @@ func (ctrl *SemesterController) CreateSemester(c *gin.Context) {
 		return
 	}
 
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "dashboard:stats").Err()
-	}
+	utils.InvalidateSemesterCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":   "success",
@@ -98,25 +118,45 @@ func (ctrl *SemesterController) CreateSemester(c *gin.Context) {
 
 func (ctrl *SemesterController) ActivateSemester(c *gin.Context) {
 	semesterID := c.Param("id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	var sem models.Semester
-	if err := db.First(&sem, "id = ?", semesterID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"status":  "error",
-			"message": "Data semester tidak ditemukan",
-		})
-		return
-	}
+	errNotFound := errors.New("semester_not_found")
 
 	err := db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&models.Semester{}).Where("is_active = ?", true).Update("is_active", false).Error; err != nil {
+		if err := utils.AcquireAdvisoryXactLock(tx, "semester:active"); err != nil {
 			return err
 		}
-		return tx.Model(&models.Semester{}).Where("id = ?", semesterID).Update("is_active", true).Error
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&sem, "id = ?", semesterID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound
+			}
+			return err
+		}
+		if err := tx.Model(&models.Semester{}).Where("is_active = ? AND id != ?", true, semesterID).Update("is_active", false).Error; err != nil {
+			return err
+		}
+		res := tx.Model(&models.Semester{}).Where("id = ?", semesterID).Updates(map[string]interface{}{
+			"is_active":  true,
+			"updated_at": time.Now(),
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errNotFound
+		}
+		return nil
 	})
 
 	if err != nil {
+		if errors.Is(err, errNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{
+				"status":  "error",
+				"message": "Data semester tidak ditemukan",
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
 			"message": "Gagal mengaktifkan semester",
@@ -124,9 +164,7 @@ func (ctrl *SemesterController) ActivateSemester(c *gin.Context) {
 		return
 	}
 
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "dashboard:stats").Err()
-	}
+	utils.InvalidateSemesterCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",
@@ -136,15 +174,51 @@ func (ctrl *SemesterController) ActivateSemester(c *gin.Context) {
 
 func (ctrl *SemesterController) DeleteSemester(c *gin.Context) {
 	semesterID := c.Param("id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
-	if err := db.Delete(&models.Semester{}, "id = ?", semesterID).Error; err != nil {
+	errNotFound := errors.New("semester_not_found")
+	errActive := errors.New("semester_is_active")
+
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := utils.AcquireAdvisoryXactLock(tx, "semester:active"); err != nil {
+			return err
+		}
+		var target models.Semester
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&target, "id = ?", semesterID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound
+			}
+			return err
+		}
+		if target.IsActive {
+			return errActive
+		}
+		return tx.Delete(&models.Semester{}, "id = ?", semesterID).Error
+	})
+
+	if err != nil {
+		if errors.Is(err, errNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{
+				"status":  "error",
+				"message": "Data semester tidak ditemukan",
+			})
+			return
+		}
+		if errors.Is(err, errActive) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": "Semester yang sedang aktif tidak dapat dihapus. Silakan aktifkan semester lain terlebih dahulu.",
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
 			"message": "Gagal menghapus semester",
 		})
 		return
 	}
+
+	utils.InvalidateSemesterCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",

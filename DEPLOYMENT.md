@@ -2,7 +2,7 @@
 
 Dokumen ini berisi panduan lengkap langkah demi langkah untuk melakukan deploy sistem **Rapor SMK (Kurikulum Merdeka)** dari GitHub ke server Linux (Ubuntu 22.04 / 24.04 LTS atau Debian 12). 
 
-Pada panduan ini, **Backend Go** dan **Frontend Vite/React** dikelola dan diawasi menggunakan **PM2**, sementara **Redis** dan **PostgreSQL** berjalan sebagai layanan sistem mandiri.
+Pada panduan ini, **Backend Go** dikelola dan diawasi menggunakan **PM2**, **Frontend React (hasil build statis `frontend/dist`)** dilayani langsung oleh **Nginx** untuk performa caching & konkurensi optimal, sementara **Redis** dan **PostgreSQL** berjalan sebagai layanan sistem mandiri.
 
 ---
 
@@ -31,18 +31,19 @@ Pada panduan ini, **Backend Go** dan **Frontend Vite/React** dikelola dan diawas
                                │
                         Port 80 / 443
                                ▼
-                        [ NGINX Proxy ]
-                        │             │
-             Rute: / ───┘             └─── Rute: /api/
-                 │                               │
-                 ▼                               ▼
-       [ PM2: Frontend ]               [ PM2: Backend Go ]
-       (Port 3000 - SPA)               (Port 8080 - Gin API)
-                                         │       │
-                        ┌────────────────┘       └──────────────┐
-                        ▼                                       ▼
-             [ Redis Server: 6379 ]                  [ PostgreSQL: 5432 ]
-           (Cache Statistik & Nilai)                  (Database Utama)
+                        [ NGINX Server ]
+                        │              │
+             Rute: / ───┘              └─── Rute: /api/
+                 │                                │
+                 ▼                                ▼
+       [ Static Files: dist/ ]         [ PM2: Backend Go ]
+       (Immutable /assets/ &           (Port 8080 - Gin API +
+        no-cache sw.js/index)           Persistent Chrome Pool)
+                                          │       │
+                         ┌────────────────┘       └──────────────┐
+                         ▼                                       ▼
+              [ Redis Server: 6379 ]                  [ PostgreSQL: 5432 ]
+            (Cache, Lock & Auth Ver.)                  (Database Utama)
 ```
 
 ---
@@ -188,7 +189,7 @@ pm2 -v
 
 3. **Sesuaikan variabel pada `backend/.env`**:
    ```ini
-   APP_ENV=development
+   APP_ENV=production
    PORT=8080
 
    # Database PostgreSQL
@@ -256,16 +257,16 @@ npm run build
 
 ---
 
-## Tahap 9: Menjalankan Sistem Menggunakan PM2
+## Tahap 9: Menjalankan Backend Menggunakan PM2
 
-Proyek ini telah dilengkapi dengan berkas [ecosystem.config.cjs](file:///var/www/rapor-smk/ecosystem.config.cjs) di root repository untuk mengelola backend dan frontend sekaligus.
+Proyek ini telah dilengkapi dengan berkas [ecosystem.config.cjs](file:///var/www/rapor-smk/ecosystem.config.cjs) di root repository untuk mengelola proses **Backend Go** dengan graceful shutdown (`kill_timeout: 20000`) untuk HTTP server dan Chrome CDP pool. Frontend hasil build (`frontend/dist`) dilayani langsung oleh Nginx tanpa membutuhkan `vite preview`.
 
 1. **Kembali ke root direktori proyek**:
    ```bash
    cd /var/www/rapor-smk
    ```
 
-2. **Jalankan kedua aplikasi dengan PM2**:
+2. **Jalankan backend dengan PM2**:
    ```bash
    pm2 start ecosystem.config.cjs
    ```
@@ -276,17 +277,16 @@ Proyek ini telah dilengkapi dengan berkas [ecosystem.config.cjs](file:///var/www
    ```
    *Tampilan yang diharapkan:*
    ```text
-   ┌────┬────────────────────┬──────────┬──────┬───────────┬──────────┐
-   │ id │ name               │ mode     │ ↺    │ status    │ cpu      │
-   ├────┼────────────────────┼──────────┼──────┼───────────┼──────────┤
-   │ 0  │ rapor-smk-backend  │ fork     │ 0    │ online    │ 0%       │
-   │ 1  │ rapor-smk-frontend │ fork     │ 0    │ online    │ 0%       │
-   └────┴────────────────────┴──────────┴──────┴───────────┴──────────┘
+   ┌────┬───────────────────┬──────────┬──────┬───────────┬──────────┐
+   │ id │ name              │ mode     │ ↺    │ status    │ cpu      │
+   ├────┼───────────────────┼──────────┼──────┼───────────┼──────────┤
+   │ 0  │ rapor-smk-backend │ fork     │ 0    │ online    │ 0%       │
+   └────┴───────────────────┴──────────┴──────┴───────────┴──────────┘
    ```
 
 4. **Lihat log aplikasi untuk memastikan koneksi database & Redis berhasil**:
    ```bash
-   pm2 logs
+   pm2 logs rapor-smk-backend
    ```
    *(Tekan `Ctrl + C` untuk keluar dari tampilan log live).*
 
@@ -299,9 +299,9 @@ Proyek ini telah dilengkapi dengan berkas [ecosystem.config.cjs](file:///var/www
 
 ---
 
-## Tahap 10: Konfigurasi Nginx Reverse Proxy
+## Tahap 10: Konfigurasi Nginx (Static Frontend + API Reverse Proxy)
 
-Nginx bertindak sebagai gerbang utama (port 80/443) yang mengarahkan trafik frontend (port 3000) dan API backend (port 8080).
+Nginx bertindak sebagai gerbang utama (port 80/443) yang melayani file statis SPA dari `/var/www/rapor-smk/frontend/dist` secara langsung dan meneruskan permintaan `/api/` ke backend Go (port 8080), termasuk dukungan streaming tanpa buffering untuk unduhan PDF/ZIP/CSV.
 
 1. **Pasang Nginx**:
    ```bash
@@ -315,11 +315,6 @@ Nginx bertindak sebagai gerbang utama (port 80/443) yang mengarahkan trafik fron
 
 3. **Salin konfigurasi berikut**:
    ```nginx
-   upstream frontend_cluster {
-       server 127.0.0.1:3000;
-       keepalive 32;
-   }
-
    upstream backend_cluster {
        server 127.0.0.1:8080;
        keepalive 64;
@@ -329,6 +324,9 @@ Nginx bertindak sebagai gerbang utama (port 80/443) yang mengarahkan trafik fron
        listen 80;
        server_name _ ; # Ganti dengan domain Anda jika ada, contoh: rapor.smk.sch.id
 
+       root /var/www/rapor-smk/frontend/dist;
+       index index.html;
+
        client_max_body_size 50M;
 
        # Kompresi Gzip
@@ -337,8 +335,39 @@ Nginx bertindak sebagai gerbang utama (port 80/443) yang mengarahkan trafik fron
        gzip_min_length 1024;
        gzip_proxied expired no-cache no-store private auth;
        gzip_types text/plain text/css text/xml text/javascript application/x-javascript application/xml application/javascript application/json;
+       gzip_disable "MSIE [1-6]\.";
 
-       # 1. API Reverse Proxy ke Backend Go
+       # 1. Aset statis ber-hash (immutable 1 tahun)
+       location /assets/ {
+           expires 1y;
+           add_header Cache-Control "public, no-transform, immutable";
+       }
+
+       # 2. Shell HTML, Service Worker, & Manifest tidak boleh di-cache lama agar update PWA segera aktif
+       location ~ ^/(index\.html|sw\.js|registerSW\.js|manifest\.webmanifest)$ {
+           add_header Cache-Control "no-cache, no-store, must-revalidate";
+           add_header Pragma "no-cache";
+           add_header Expires "0";
+       }
+
+       # 3. Streaming PDF, batch ZIP, & ekspor CSV: matikan proxy_buffering agar data langsung mengalir
+       location ~ ^/api/v1/(pkl/)?(reports/.*(zip|pdf)|export-certificate-data)$ {
+           proxy_pass http://backend_cluster;
+           proxy_http_version 1.1;
+           proxy_set_header Connection "";
+           proxy_set_header Host $host;
+           proxy_set_header X-Real-IP $remote_addr;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+
+           proxy_buffering off;
+           gzip off;
+           proxy_connect_timeout 60s;
+           proxy_read_timeout 300s;
+           proxy_send_timeout 300s;
+       }
+
+       # 4. API Reverse Proxy ke Backend Go
        location /api/ {
            proxy_pass http://backend_cluster/api/;
            proxy_http_version 1.1;
@@ -348,7 +377,6 @@ Nginx bertindak sebagai gerbang utama (port 80/443) yang mengarahkan trafik fron
            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
            proxy_set_header X-Forwarded-Proto $scheme;
 
-           # Buffer & timeout untuk unduhan PDF/ZIP rombel
            proxy_buffering on;
            proxy_buffer_size 128k;
            proxy_buffers 8 128k;
@@ -358,14 +386,10 @@ Nginx bertindak sebagai gerbang utama (port 80/443) yang mengarahkan trafik fron
            proxy_send_timeout 180s;
        }
 
-       # 2. Reverse Proxy ke Frontend PM2
+       # 5. SPA Fallback (jangan cache index.html lintas deployment)
        location / {
-           proxy_pass http://frontend_cluster;
-           proxy_http_version 1.1;
-           proxy_set_header Upgrade $http_upgrade;
-           proxy_set_header Connection 'upgrade';
-           proxy_set_header Host $host;
-           proxy_cache_bypass $http_upgrade;
+           add_header Cache-Control "no-cache, must-revalidate";
+           try_files $uri $uri/ /index.html;
        }
    }
    ```
@@ -433,6 +457,6 @@ go build -ldflags="-w -s" -o bin/server ./cmd/server/main.go
 ./bin/migrate -dir=up
 cd ..
 
-# 4. Restart aplikasi di PM2
-pm2 restart all
+# 4. Restart backend di PM2 (frontend statis otomatis terbarui dari folder dist/)
+pm2 restart rapor-smk-backend
 ```

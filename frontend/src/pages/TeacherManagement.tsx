@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { masterService } from '../services/master.service';
+import { api } from '../services/api';
 import { TeacherItem, Rombel, Subject, TeachingAssignment, User } from '../types';
 import { M3Button, M3Card } from '../components/m3';
 
@@ -109,9 +110,68 @@ export const TeacherManagement: React.FC = () => {
     }
   }, [showBanner]);
 
+  const refreshSlices = useCallback(
+    async (slices: Array<'teachers' | 'rombels' | 'subjects' | 'assignments'>) => {
+      setIsRefreshing(true);
+      try {
+        await Promise.all(
+          slices.map(async (slice) => {
+            if (slice === 'teachers') {
+              const tRes = await masterService.getTeachers();
+              setTeachers(tRes.teachers || []);
+            } else if (slice === 'rombels') {
+              const rRes = await masterService.getRombels();
+              setRombels(rRes.rombels || []);
+            } else if (slice === 'subjects') {
+              const sRes = await masterService.getSubjects();
+              setSubjects(sRes.subjects || []);
+            } else if (slice === 'assignments') {
+              const aRes = await masterService.getTeachingAssignments();
+              setAssignments(aRes.assignments || []);
+            }
+          })
+        );
+      } catch (err: unknown) {
+        console.error(err);
+        showBanner('error', 'Gagal menyegarkan data.');
+      } finally {
+        setIsRefreshing(false);
+      }
+    },
+    [showBanner]
+  );
+
   useEffect(() => {
     loadAllData();
   }, [loadAllData]);
+
+  const teacherById = useMemo(() => {
+    const map = new Map<string, TeacherItem>();
+    for (let i = 0; i < teachers.length; i += 1) {
+      map.set(teachers[i].id, teachers[i]);
+    }
+    return map;
+  }, [teachers]);
+
+  const rombelsByWaliId = useMemo(() => {
+    const map = new Map<string, Rombel[]>();
+    for (let i = 0; i < rombels.length; i += 1) {
+      const r = rombels[i];
+      if (!r.wali_kelas_id) continue;
+      const list = map.get(r.wali_kelas_id);
+      if (list) list.push(r);
+      else map.set(r.wali_kelas_id, [r]);
+    }
+    map.forEach((matched, waliId) => {
+      if (matched.length > 1) {
+        const withStudents = matched.filter((r) => (r.student_count || 0) > 0);
+        if (withStudents.length > 0) {
+          map.set(waliId, withStudents);
+        }
+      }
+    });
+    return map;
+  }, [rombels]);
 
   const getTeacherWaliRombels = useCallback(
     (teacher: TeacherItem): Rombel[] => {
@@ -121,29 +181,33 @@ export const TeacherManagement: React.FC = () => {
       if (teacher.wali_rombel) {
         return [teacher.wali_rombel];
       }
-      const matched = rombels.filter((r) => r.wali_kelas_id === teacher.id);
-      if (matched.length > 1) {
-        const withStudents = matched.filter((r) => (r.student_count || 0) > 0);
-        if (withStudents.length > 0) return withStudents;
-      }
-      return matched;
+      return rombelsByWaliId.get(teacher.id) || [];
     },
-    [rombels]
+    [rombelsByWaliId]
   );
 
-  // Grouped assignments for detail modal
-  const groupedAssignments = useMemo(() => {
+  // Single O(N) grouped assignments shared by AssignmentsTab and detail modal
+  const { groupedAssignments, groupedAssignmentsByGuruId } = useMemo(() => {
     const map = new Map<string, TeacherAssignmentGroup>();
+    const seenSubjectsByGuru = new Map<string, Set<string>>();
+    const seenRombelsByGuru = new Map<string, Set<string>>();
 
-    assignments.forEach((assign) => {
+    for (let i = 0; i < assignments.length; i += 1) {
+      const assign = assignments[i];
       const guruId = assign.guru_id || assign.guru?.id || 'unknown';
-      if (!map.has(guruId)) {
+      let group = map.get(guruId);
+      if (!group) {
         const teacherObj: User =
-          teachers.find((t) => t.id === guruId) ||
-          assign.guru ||
-          { id: guruId, name: 'Guru Tidak Diketahui', role: 'guru', email: '', is_initial_password: false };
+          teacherById.get(guruId) ||
+          assign.guru || {
+            id: guruId,
+            name: 'Guru Tidak Diketahui',
+            role: 'guru',
+            email: '',
+            is_initial_password: false,
+          };
 
-        map.set(guruId, {
+        group = {
           guru: teacherObj,
           guru_id: guruId,
           total_assignments: 0,
@@ -153,10 +217,12 @@ export const TeacherManagement: React.FC = () => {
           assignments: [],
           has_manual_override: false,
           has_dapodik: false,
-        });
+        };
+        map.set(guruId, group);
+        seenSubjectsByGuru.set(guruId, new Set<string>());
+        seenRombelsByGuru.set(guruId, new Set<string>());
       }
 
-      const group = map.get(guruId)!;
       group.total_assignments += 1;
       group.total_jam += assign.jam_per_minggu || 0;
       group.assignments.push(assign);
@@ -164,21 +230,33 @@ export const TeacherManagement: React.FC = () => {
       if (assign.is_manual_override) group.has_manual_override = true;
       else group.has_dapodik = true;
 
-      if (assign.subject && !group.unique_subjects.some((s) => s.id === assign.subject?.id)) {
-        group.unique_subjects.push(assign.subject);
+      if (assign.subject) {
+        const subSet = seenSubjectsByGuru.get(guruId)!;
+        if (!subSet.has(assign.subject.id)) {
+          subSet.add(assign.subject.id);
+          group.unique_subjects.push(assign.subject);
+        }
       }
-      if (assign.rombel && !group.unique_rombels.some((r) => r.id === assign.rombel?.id)) {
-        group.unique_rombels.push(assign.rombel);
+      if (assign.rombel) {
+        const romSet = seenRombelsByGuru.get(guruId)!;
+        if (!romSet.has(assign.rombel.id)) {
+          romSet.add(assign.rombel.id);
+          group.unique_rombels.push(assign.rombel);
+        }
       }
-    });
+    }
 
-    return Array.from(map.values());
-  }, [assignments, teachers]);
+    const sorted = Array.from(map.values()).sort((a, b) =>
+      (a.guru?.name || '').localeCompare(b.guru?.name || '')
+    );
+
+    return { groupedAssignments: sorted, groupedAssignmentsByGuruId: map };
+  }, [assignments, teacherById]);
 
   const currentDetailGroup = useMemo(() => {
     if (!selectedTeacherIdForDetail) return null;
-    return groupedAssignments.find((g) => g.guru_id === selectedTeacherIdForDetail) || null;
-  }, [selectedTeacherIdForDetail, groupedAssignments]);
+    return groupedAssignmentsByGuruId.get(selectedTeacherIdForDetail) || null;
+  }, [selectedTeacherIdForDetail, groupedAssignmentsByGuruId]);
 
   // Overall Statistics
   const stats = useMemo(() => {
@@ -238,7 +316,7 @@ export const TeacherManagement: React.FC = () => {
         setIsTeacherModalOpen(false);
         showBanner('success', res.message || 'Data profil guru berhasil diperbarui.');
       }
-      await loadAllData(true);
+      await refreshSlices(['teachers']);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal menyimpan data guru.';
       showBanner('error', msg);
@@ -283,7 +361,7 @@ export const TeacherManagement: React.FC = () => {
       const res = await masterService.deleteTeacher(selectedTeacher.id);
       setIsDeleteTeacherOpen(false);
       showBanner('success', res.message || 'Akun guru berhasil dinonaktifkan.');
-      await loadAllData(true);
+      await refreshSlices(['teachers', 'rombels']);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal menonaktifkan guru.';
       showBanner('error', msg);
@@ -299,18 +377,17 @@ export const TeacherManagement: React.FC = () => {
   };
 
   const handleSaveAssignment = async (guruId: string, subjectId: string, rombelIds: string[]) => {
+    if (rombelIds.length === 0) return;
     setIsSubmitting(true);
     try {
-      for (const rId of rombelIds) {
-        await masterService.createTeachingAssignment({
-          guru_id: guruId,
-          subject_id: subjectId,
-          rombel_id: rId,
-        });
-      }
+      const res = await masterService.createTeachingAssignment({
+        guru_id: guruId,
+        subject_id: subjectId,
+        rombel_ids: rombelIds,
+      });
       setIsAddAssignmentOpen(false);
-      showBanner('success', `Berhasil menambahkan ${rombelIds.length} penugasan mengajar.`);
-      await loadAllData(true);
+      showBanner('success', res.message || `Berhasil menambahkan ${rombelIds.length} penugasan mengajar.`);
+      await refreshSlices(['assignments']);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal menambahkan penugasan.';
       showBanner('error', msg);
@@ -336,7 +413,7 @@ export const TeacherManagement: React.FC = () => {
       const res = await masterService.deleteTeachingAssignment(selectedAssignment.id);
       setIsDeleteAssignmentOpen(false);
       showBanner('success', res.message || 'Penugasan mengajar berhasil dihapus.');
-      await loadAllData(true);
+      await refreshSlices(['assignments']);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal menghapus penugasan.';
       showBanner('error', msg);
@@ -358,7 +435,7 @@ export const TeacherManagement: React.FC = () => {
       const res = await masterService.setWaliKelas(rombelId, guruId || null);
       setIsAssignWaliOpen(false);
       showBanner('success', res.message || 'Wali kelas berhasil disimpan.');
-      await loadAllData(true);
+      await refreshSlices(['rombels', 'teachers']);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal menyimpan wali kelas.';
       showBanner('error', msg);
@@ -381,7 +458,7 @@ export const TeacherManagement: React.FC = () => {
       });
       setIsAddRombelOpen(false);
       showBanner('success', res.message || 'Rombel baru berhasil dibuat.');
-      await loadAllData(true);
+      await refreshSlices(['rombels']);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal membuat rombel baru.';
       showBanner('error', msg);
@@ -412,7 +489,10 @@ export const TeacherManagement: React.FC = () => {
           <M3Button
             variant="outlined"
             size="sm"
-            onClick={() => loadAllData(true)}
+            onClick={() => {
+              api.clearCache();
+              void loadAllData(true);
+            }}
             disabled={isRefreshing}
             icon={<RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />}
           >
@@ -652,7 +732,7 @@ export const TeacherManagement: React.FC = () => {
         <AssignmentsTab
           teachers={teachers}
           activeRombels={activeRombels}
-          assignments={assignments}
+          groupedAssignments={groupedAssignments}
           isLoading={isLoading}
           onAddAssignment={() => handleOpenAddAssignment()}
           onOpenDetail={handleOpenDetailModal}

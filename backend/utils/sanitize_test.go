@@ -1,10 +1,14 @@
 package utils
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSanitizeLogoURL(t *testing.T) {
 	allowed := []string{
 		"data:image/png;base64,iVBORw0KGgo=",
+		"DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=",
 		"data:image/jpeg;base64,/9j/4AAQ=",
 		"data:image/webp;base64,UklGRh4=",
 		"https://smkalazharsempu.sch.id/logo.png",
@@ -27,6 +31,25 @@ func TestSanitizeLogoURL(t *testing.T) {
 		if got := SanitizeLogoURL(u); got != "" {
 			t.Errorf("expected dangerous URL %q to be rejected, got %q", u, got)
 		}
+	}
+}
+
+func TestSanitizeLogoURL_LargeBase64DoesNotCopyWholeString(t *testing.T) {
+	// 2 MB base64 payload; SanitizeLogoURL must only inspect leading 32 bytes instead of lowercasing the full 2MB string.
+	large := "DATA:IMAGE/PNG;BASE64," + strings.Repeat("ABCD", 512*1024)
+	if got := SanitizeLogoURL(large); got != large {
+		t.Fatal("expected large valid base64 data URL to be accepted")
+	}
+
+	// Verify memory allocated per call stays tiny (< 4 KB instead of > 2 MB)
+	res := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = SanitizeLogoURL(large)
+		}
+	})
+	if res.AllocedBytesPerOp() > 4096 {
+		t.Fatalf("SanitizeLogoURL allocated %d B/op on 2MB base64 payload; expected <= 4096 B/op", res.AllocedBytesPerOp())
 	}
 }
 

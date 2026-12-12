@@ -69,7 +69,9 @@ func (s *PklReportService) GetPklStudentReportData(db *gorm.DB, studentID string
 	}
 
 	var student models.Student
-	if err := db.Preload("Rombel.WaliKelas").Where("id = ?", studentID).First(&student).Error; err != nil {
+	if err := db.Preload("Rombel").
+		Preload("Rombel.WaliKelas", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name, nip_nik") }).
+		Where("id = ?", studentID).First(&student).Error; err != nil {
 		return nil, fmt.Errorf("siswa tidak ditemukan: %w", err)
 	}
 	if student.Rombel == nil {
@@ -78,15 +80,20 @@ func (s *PklReportService) GetPklStudentReportData(db *gorm.DB, studentID string
 
 	var schoolProfile models.SchoolProfile
 	hasSchoolProfile := false
-	if err := db.Order("updated_at DESC").First(&schoolProfile).Error; err == nil && schoolProfile.ID != "" {
+	if cachedProfile, found, pErr := GetCachedSchoolProfile(db); pErr == nil && found && cachedProfile != nil {
+		schoolProfile = *cachedProfile
 		hasSchoolProfile = true
 	}
 
 	var dConfig models.DapodikConfig
-	db.Where("is_active = true").First(&dConfig)
+	if !hasSchoolProfile || schoolProfile.NPSN == "" {
+		_ = db.Select("id, npsn").Where("is_active = true").First(&dConfig).Error
+	}
 
 	var kepsek models.User
-	db.Where("role = ?", models.RoleAdmin).First(&kepsek)
+	if !hasSchoolProfile || schoolProfile.KepalaSekolahNama == "" {
+		_ = db.Select("id, name, nip_nik").Where("role = ?", models.RoleAdmin).First(&kepsek).Error
+	}
 
 	// Placement & PKL grade
 	var member models.PklGroupMember
@@ -633,7 +640,11 @@ func (s *PklReportService) GeneratePklReportHTML(data *PklStudentReportData) (st
 }
 
 func (s *PklReportService) GeneratePklPDFWithContext(ctx context.Context, htmlContent string) ([]byte, error) {
-	return s.reportService.GeneratePDFWithContext(ctx, htmlContent)
+	return s.reportService.GeneratePDFWithPriority(ctx, htmlContent, PDFPrioritySingle)
+}
+
+func (s *PklReportService) GeneratePklPDFWithPriority(ctx context.Context, htmlContent string, priority PDFPriority) ([]byte, error) {
+	return s.reportService.GeneratePDFWithPriority(ctx, htmlContent, priority)
 }
 
 // StreamPklRombelZipWithContext streams each rendered PKL PDF directly into out (e.g. HTTP ResponseWriter)
@@ -645,26 +656,35 @@ func (s *PklReportService) StreamPklRombelZipWithContext(ctx context.Context, db
 	}
 
 	var rombel models.Rombel
-	if err := db.Preload("WaliKelas").First(&rombel, "id = ?", rombelID).Error; err != nil {
+	if err := db.Preload("WaliKelas", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name, nip_nik") }).
+		First(&rombel, "id = ?", rombelID).Error; err != nil {
 		return "", fmt.Errorf("rombel tidak ditemukan: %w", err)
 	}
 
 	var students []models.Student
-	if err := db.Where("rombel_id = ?", rombelID).Order("name ASC").Find(&students).Error; err != nil {
+	if err := db.Where("rombel_id = ? AND is_active = ?", rombelID, true).Order("name ASC").Find(&students).Error; err != nil {
 		return "", err
 	}
 	if len(students) == 0 {
-		return "", fmt.Errorf("tidak ada siswa di rombel ini")
+		return "", fmt.Errorf("tidak ada siswa aktif di rombel ini")
 	}
 
 	var schoolProfile models.SchoolProfile
-	hasSchoolProfile := db.Order("updated_at DESC").First(&schoolProfile).Error == nil && schoolProfile.ID != ""
+	hasSchoolProfile := false
+	if cachedProfile, found, pErr := GetCachedSchoolProfile(db); pErr == nil && found && cachedProfile != nil {
+		schoolProfile = *cachedProfile
+		hasSchoolProfile = true
+	}
 
 	var dConfig models.DapodikConfig
-	db.Where("is_active = true").First(&dConfig)
+	if !hasSchoolProfile || schoolProfile.NPSN == "" {
+		_ = db.Select("id, npsn").Where("is_active = true").First(&dConfig).Error
+	}
 
 	var kepsek models.User
-	db.Where("role = ?", models.RoleAdmin).First(&kepsek)
+	if !hasSchoolProfile || schoolProfile.KepalaSekolahNama == "" {
+		_ = db.Select("id, name, nip_nik").Where("role = ?", models.RoleAdmin).First(&kepsek).Error
+	}
 
 	studentIDs := make([]string, len(students))
 	for i, st := range students {
@@ -710,89 +730,140 @@ func (s *PklReportService) StreamPklRombelZipWithContext(ctx context.Context, db
 		noteMap[n.StudentID] = n
 	}
 
+	const workerCount = 3
+	type pklPDFJob struct {
+		idx     int
+		student models.Student
+	}
 	type pdfResult struct {
 		filename string
 		data     []byte
 		err      error
 	}
 
-	resultsChan := make(chan pdfResult, 3)
+	zipCtx, cancelZip := context.WithCancel(ctx)
+	defer cancelZip()
+
+	jobs := make(chan pklPDFJob)
+	resultsChan := make(chan pdfResult, workerCount)
 	var wg sync.WaitGroup
-	workerSem := make(chan struct{}, 3)
 
-	for i, st := range students {
-		if ctx.Err() != nil {
-			break
-		}
-		wg.Add(1)
-		go func(idx int, student models.Student) {
-			defer wg.Done()
-			select {
-			case workerSem <- struct{}{}:
-				defer func() { <-workerSem }()
-			case <-ctx.Done():
-				resultsChan <- pdfResult{err: ctx.Err()}
-				return
-			}
-
-			grp, hasPlacement := groupByStudent[student.ID]
-			grd, hasGrade := gradeByStudent[student.ID]
-			att := attMap[student.ID]
-			note := noteMap[student.ID]
-
-			reportData := s.assemblePklReportData(
-				sem,
-				student,
-				&rombel,
-				hasSchoolProfile,
-				schoolProfile,
-				dConfig,
-				kepsek,
-				hasPlacement,
-				grp,
-				hasGrade,
-				grd,
-				&att,
-				ekskulMap[student.ID],
-				&note,
-			)
-
-			htmlStr, err := s.GeneratePklReportHTML(reportData)
-			if err != nil {
-				resultsChan <- pdfResult{err: err}
-				return
-			}
-
-			pdfBytes, err := s.GeneratePklPDFWithContext(ctx, htmlStr)
-			if err != nil {
-				resultsChan <- pdfResult{err: err}
-				return
-			}
-
-			resultsChan <- pdfResult{
-				filename: fmt.Sprintf("%02d_Rapor_PKL_%s_%s.pdf", idx+1, utils.SanitizeFilename(student.Nisn), utils.SanitizeFilename(student.Name)),
-				data:     pdfBytes,
-			}
-		}(i, st)
+	numWorkers := workerCount
+	if len(students) < numWorkers {
+		numWorkers = len(students)
 	}
 
-	zw := zip.NewWriter(out)
-	doneConsumer := make(chan struct{})
-	go func() {
-		defer close(doneConsumer)
-		for r := range resultsChan {
-			if r.err == nil && len(r.data) > 0 {
-				if f, err := zw.Create(r.filename); err == nil {
-					_, _ = f.Write(r.data)
+	for w := 0; w < numWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				if zipCtx.Err() != nil {
+					return
 				}
+				idx := job.idx
+				student := job.student
+
+				grp, hasPlacement := groupByStudent[student.ID]
+				grd, hasGrade := gradeByStudent[student.ID]
+				att := attMap[student.ID]
+				note := noteMap[student.ID]
+
+				reportData := s.assemblePklReportData(
+					sem,
+					student,
+					&rombel,
+					hasSchoolProfile,
+					schoolProfile,
+					dConfig,
+					kepsek,
+					hasPlacement,
+					grp,
+					hasGrade,
+					grd,
+					&att,
+					ekskulMap[student.ID],
+					&note,
+				)
+
+				htmlStr, err := s.GeneratePklReportHTML(reportData)
+				if err != nil {
+					select {
+					case resultsChan <- pdfResult{err: fmt.Errorf("siswa %s: %w", student.Name, err)}:
+					case <-zipCtx.Done():
+					}
+					return
+				}
+
+				pdfBytes, err := s.GeneratePklPDFWithPriority(zipCtx, htmlStr, PDFPriorityBatch)
+				if err != nil {
+					select {
+					case resultsChan <- pdfResult{err: fmt.Errorf("siswa %s: %w", student.Name, err)}:
+					case <-zipCtx.Done():
+					}
+					return
+				}
+
+				select {
+				case resultsChan <- pdfResult{
+					filename: fmt.Sprintf("%02d_Rapor_PKL_%s_%s.pdf", idx+1, utils.SanitizeFilename(student.Nisn), utils.SanitizeFilename(student.Name)),
+					data:     pdfBytes,
+				}:
+				case <-zipCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	go func() {
+		defer close(jobs)
+		for i, st := range students {
+			select {
+			case jobs <- pklPDFJob{idx: i, student: st}:
+			case <-zipCtx.Done():
+				return
 			}
 		}
 	}()
 
-	wg.Wait()
-	close(resultsChan)
-	<-doneConsumer
+	go func() {
+		wg.Wait()
+		close(resultsChan)
+	}()
 
+	zw := zip.NewWriter(out)
+	var firstErr error
+	for r := range resultsChan {
+		if firstErr != nil {
+			continue
+		}
+		if r.err != nil {
+			firstErr = r.err
+			cancelZip()
+			continue
+		}
+		if len(r.data) == 0 {
+			firstErr = fmt.Errorf("hasil PDF PKL kosong untuk entri %s", r.filename)
+			cancelZip()
+			continue
+		}
+		f, err := zw.Create(r.filename)
+		if err != nil {
+			firstErr = fmt.Errorf("gagal membuat entri ZIP PKL %s: %w", r.filename, err)
+			cancelZip()
+			continue
+		}
+		if _, err := f.Write(r.data); err != nil {
+			firstErr = fmt.Errorf("gagal menulis entri ZIP PKL %s: %w", r.filename, err)
+			cancelZip()
+			continue
+		}
+	}
+
+	if firstErr != nil {
+		return "", fmt.Errorf("proses pembuatan zip Rapor PKL gagal: %w", firstErr)
+	}
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("proses pembuatan zip Rapor PKL dibatalkan: %w", err)
 	}

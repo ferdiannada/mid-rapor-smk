@@ -1,20 +1,17 @@
 package controllers
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"golang.org/x/sync/singleflight"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
 	"rapor-smk-backend/services"
 	"rapor-smk-backend/utils"
 )
-
-var progressSF singleflight.Group
 
 type ReportController struct {
 	reportService *services.ReportService
@@ -30,7 +27,7 @@ func NewReportController() *ReportController {
 func (ctrl *ReportController) GetStudentReportPreview(c *gin.Context) {
 	studentID := c.Param("student_id")
 	semesterID := c.Query("semester_id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	if !utils.VerifyStudentReportAccess(db, c, studentID) {
 		return
@@ -55,7 +52,7 @@ func (ctrl *ReportController) GetStudentReportPreview(c *gin.Context) {
 func (ctrl *ReportController) GetStudentReportHTML(c *gin.Context) {
 	studentID := c.Param("student_id")
 	semesterID := c.Query("semester_id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	if !utils.VerifyStudentReportAccess(db, c, studentID) {
 		return
@@ -81,7 +78,7 @@ func (ctrl *ReportController) GetStudentReportHTML(c *gin.Context) {
 func (ctrl *ReportController) GetStudentReportPDF(c *gin.Context) {
 	studentID := c.Param("student_id")
 	semesterID := c.Query("semester_id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	if !utils.VerifyStudentReportAccess(db, c, studentID) {
 		return
@@ -121,20 +118,36 @@ func (ctrl *ReportController) GetStudentReportPDF(c *gin.Context) {
 	c.Data(http.StatusOK, "application/pdf", pdfBytes)
 }
 
-// GetRombelReportZip downloads all student PDFs in a rombel as a streaming ZIP archive
-// Streams directly to c.Writer to minimize RAM usage to only ~3MB instead of retaining all PDFs in memory.
+// GetRombelReportZip downloads all active student PDFs in a rombel as a streaming ZIP archive.
+// Validates semester, rombel, and student presence BEFORE emitting ZIP headers so errors return proper JSON.
 func (ctrl *ReportController) GetRombelReportZip(c *gin.Context) {
 	rombelID := c.Param("rombel_id")
 	semesterID := c.Query("semester_id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	if !utils.VerifyRombelReportAccess(db, c, rombelID) {
+		return
+	}
+
+	sem, err := services.ResolveSemester(db, semesterID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester tidak ditemukan: " + err.Error()})
 		return
 	}
 
 	var rombel models.Rombel
 	if err := db.Select("id, name").Where("id = ?", rombelID).First(&rombel).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Rombongan belajar tidak ditemukan"})
+		return
+	}
+
+	var hasStudents bool
+	if err := db.Raw("SELECT EXISTS(SELECT 1 FROM students WHERE rombel_id = ? AND is_active = ?)", rombelID, true).Scan(&hasStudents).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal memeriksa daftar siswa rombel"})
+		return
+	}
+	if !hasStudents {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Tidak ada peserta didik aktif di rombongan belajar ini"})
 		return
 	}
 
@@ -145,7 +158,8 @@ func (ctrl *ReportController) GetRombelReportZip(c *gin.Context) {
 	c.Header("Pragma", "no-cache")
 	c.Header("Expires", "0")
 
-	_, err := ctrl.reportService.StreamRombelZipWithContext(c.Request.Context(), db, rombelID, semesterID, c.Writer)
+	streamWriter := utils.NewStreamingDeadlineWriter(c.Writer, 3*time.Minute)
+	_, err = ctrl.reportService.StreamRombelZipWithContext(c.Request.Context(), db, rombelID, sem.ID, streamWriter)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -155,36 +169,23 @@ func (ctrl *ReportController) GetRombelReportZip(c *gin.Context) {
 // GetGradeProgress returns real-time completion tracking per subject & rombel
 func (ctrl *ReportController) GetGradeProgress(c *gin.Context) {
 	semesterID := c.Query("semester_id")
-	db := config.DB
+	ctx := c.Request.Context()
+	db := config.DB.WithContext(ctx)
 
-	cacheKey := fmt.Sprintf("dashboard:grade-progress:sem:%s", semesterID)
-	if config.RDB != nil {
-		if raw, err := config.RDB.Get(config.RedisCtx, cacheKey).Result(); err == nil {
-			var cachedProgress []services.GradeProgressItem
-			if json.Unmarshal([]byte(raw), &cachedProgress) == nil {
-				c.JSON(http.StatusOK, gin.H{
-					"status":   "success",
-					"progress": cachedProgress,
-					"cached":   true,
-				})
-				return
-			}
-		}
+	// Normalize cache key using resolved semester ID so ?semester_id= and ?semester_id=<activeID> share 1 cache entry
+	sem, err := services.ResolveSemester(db, semesterID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"status":  "error",
+			"message": "Semester tidak ditemukan: " + err.Error(),
+		})
+		return
 	}
 
-	v, err, _ := progressSF.Do(cacheKey, func() (interface{}, error) {
-		p, err := ctrl.reportService.GetGradeProgress(db, semesterID)
-		if err != nil {
-			return nil, err
-		}
-		if config.RDB != nil {
-			if data, err := json.Marshal(p); err == nil {
-				_ = config.RDB.Set(config.RedisCtx, cacheKey, string(data), 2*time.Minute).Err()
-			}
-		}
-		return p, nil
+	cacheKey := utils.CacheKeyGradeProgress(sem.ID)
+	progress, cached, err := utils.CacheGetOrLoadCtx(ctx, cacheKey, 2*time.Minute, func(loadCtx context.Context) ([]services.GradeProgressItem, error) {
+		return ctrl.reportService.GetGradeProgress(config.DB.WithContext(loadCtx), sem.ID)
 	})
-
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
@@ -193,10 +194,12 @@ func (ctrl *ReportController) GetGradeProgress(c *gin.Context) {
 		return
 	}
 
-	progress, _ := v.([]services.GradeProgressItem)
-
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"status":   "success",
 		"progress": progress,
-	})
+	}
+	if cached {
+		resp["cached"] = true
+	}
+	c.JSON(http.StatusOK, resp)
 }

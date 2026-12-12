@@ -1,7 +1,14 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
 import { User } from '../types';
 import { authService } from '../services/auth.service';
-import { precacheMasterData } from '../services/offline';
+import { api } from '../services/api';
+import {
+  precacheMasterData,
+  setActiveOfflineUser,
+  clearActiveUserMasterCache,
+  purgeLegacySharedOfflineDB,
+  outboxWorker,
+} from '../services/offline';
 
 interface AuthContextType {
   user: User | null;
@@ -9,7 +16,7 @@ interface AuthContextType {
   isAuthenticated: boolean;
   isLoading: boolean;
   login: (identifier: string, password: string) => Promise<void>;
-  logout: () => void;
+  logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
 }
 
@@ -21,60 +28,86 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   useEffect(() => {
+    let active = true;
     const savedToken = localStorage.getItem('rapor_token');
     const savedUserStr = localStorage.getItem('rapor_user');
 
+    void purgeLegacySharedOfflineDB();
+
     if (savedToken && savedUserStr) {
       try {
-        const parsedUser = JSON.parse(savedUserStr);
+        const parsedUser: User = JSON.parse(savedUserStr);
+        void setActiveOfflineUser(parsedUser?.id ?? null).then(() => {
+          void outboxWorker.resetForUserSwitch();
+        });
         setToken(savedToken);
         setUser(parsedUser);
 
-        // Fetch fresh profile in background
         authService
           .getMe()
-          .then((res) => {
+          .then(async (res) => {
+            if (!active) return;
+            await setActiveOfflineUser(res.user.id);
             setUser(res.user);
           })
           .catch(() => {
-            // If failed with 401, api client will handle redirect
+            // 401 is handled in-place by ApiClient -> InPlaceReauthModal
           });
       } catch {
         localStorage.removeItem('rapor_token');
         localStorage.removeItem('rapor_user');
+        void setActiveOfflineUser(null);
       }
+    } else {
+      void setActiveOfflineUser(null);
     }
     setIsLoading(false);
+
+    return () => {
+      active = false;
+    };
   }, []);
 
-  // Jalankan background pre-caching master data saat pengguna aktif
+  // Run precache keyed on user identity (user?.id) rather than object reference
+  const userId = user?.id ?? null;
   useEffect(() => {
-    if (user) {
-      precacheMasterData(user);
+    if (user && userId) {
+      void setActiveOfflineUser(userId).then(() => {
+        void precacheMasterData(user);
+      });
     }
-  }, [user]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId]);
 
-  const login = async (identifier: string, password: string) => {
+  const login = useCallback(async (identifier: string, password: string) => {
+    api.clearCache();
     const res = await authService.login(identifier, password);
+    await setActiveOfflineUser(res.user.id);
     setToken(res.token);
     setUser(res.user);
-  };
+    await outboxWorker.resetForUserSwitch();
+  }, []);
 
-  const logout = () => {
+  const logout = useCallback(async () => {
+    api.clearCache();
+    await clearActiveUserMasterCache();
+    await setActiveOfflineUser(null);
     authService.logout();
     setToken(null);
     setUser(null);
+    await outboxWorker.resetForUserSwitch();
     window.location.href = '/login';
-  };
+  }, []);
 
-  const refreshUser = async () => {
+  const refreshUser = useCallback(async () => {
     try {
       const res = await authService.getMe();
+      await setActiveOfflineUser(res.user.id);
       setUser(res.user);
     } catch (err) {
       console.error('Failed to refresh user', err);
     }
-  };
+  }, []);
 
   return (
     <AuthContext.Provider

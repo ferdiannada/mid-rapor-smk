@@ -27,6 +27,7 @@ import { Link } from 'react-router-dom';
 import { masterService } from '../services/master.service';
 import { Subject, SubjectGroupSummary } from '../types';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
 
 export const SubjectGroups: React.FC = () => {
   const [groups, setGroups] = useState<SubjectGroupSummary[]>([]);
@@ -124,8 +125,10 @@ export const SubjectGroups: React.FC = () => {
 
       setAllSubjects(subjectsRes.subjects || []);
       setSelectedSubjectIds([]);
-      if (loadedGroups.length > 0 && !loadedGroups.some((g) => g.kode === bulkTargetKelompok)) {
-        setBulkTargetKelompok(loadedGroups[0].kode);
+      if (loadedGroups.length > 0) {
+        setBulkTargetKelompok((prev) =>
+          loadedGroups.some((g) => g.kode === prev) ? prev : loadedGroups[0].kode
+        );
       }
     } catch (err: any) {
       console.error(err);
@@ -133,15 +136,18 @@ export const SubjectGroups: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [bulkTargetKelompok, showBanner]);
+  }, [showBanner]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 200);
+  const selectedSubjectIdSet = useMemo(() => new Set(selectedSubjectIds), [selectedSubjectIds]);
+
   const filteredSubjects = useMemo(() => {
+    const q = debouncedSearchQuery.toLowerCase().trim();
     return allSubjects.filter((s) => {
-      const q = searchQuery.toLowerCase().trim();
       const matchSearch =
         !q ||
         s.nama.toLowerCase().includes(q) ||
@@ -150,7 +156,7 @@ export const SubjectGroups: React.FC = () => {
         selectedGroupFilter === 'all' || s.kelompok === selectedGroupFilter;
       return matchSearch && matchGroup;
     });
-  }, [allSubjects, searchQuery, selectedGroupFilter]);
+  }, [allSubjects, debouncedSearchQuery, selectedGroupFilter]);
 
   // --- REORDER LOGIC ---
 
@@ -1237,7 +1243,7 @@ export const SubjectGroups: React.FC = () => {
                     </tr>
                   ) : (
                     filteredSubjects.map((sub) => {
-                      const isSelected = selectedSubjectIds.includes(sub.id);
+                      const isSelected = selectedSubjectIdSet.has(sub.id);
                       return (
                         <tr
                           key={sub.id}

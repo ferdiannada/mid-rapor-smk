@@ -21,12 +21,14 @@ import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
 import { gradeService } from '../services/grade.service';
+import { isAbortError, isRetryableOfflineError } from '../services/api';
 import { useOfflineSync } from '../hooks/useOfflineSync';
 import { cleanTpDescription } from '../utils/curriculum';
 import {
   saveDraft,
   getDraft,
   deleteDraft,
+  deleteDraftIfOlderOrEqual,
   enqueueOutbox,
   outboxWorker,
   saveMasterCache,
@@ -43,6 +45,64 @@ import {
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
 import { GradeStudentRow, LocalStudentGrade } from '../components/grade/GradeStudentRow';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+
+interface TpHeaderCellProps {
+  tp: LearningObjective;
+  allChecked: boolean;
+  onToggleAll: (tpId: string) => void;
+}
+
+const TpHeaderCell: React.FC<TpHeaderCellProps> = React.memo(({ tp, allChecked, onToggleAll }) => {
+  const [showTooltip, setShowTooltip] = useState(false);
+
+  return (
+    <th className="py-3 px-2 min-w-[105px] text-center border-l border-m3-outline-variant/30 relative group select-none">
+      <div className="flex flex-col items-center justify-center gap-1.5">
+        <div
+          className="flex items-center gap-1 cursor-pointer"
+          onMouseEnter={() => setShowTooltip(true)}
+          onMouseLeave={() => setShowTooltip(false)}
+        >
+          <span className="font-bold text-xs">{tp.kode_tp}</span>
+          <HelpCircle className="w-3.5 h-3.5 text-m3-outline group-hover:text-m3-primary" />
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onToggleAll(tp.id)}
+          className={`text-[10px] px-2 py-0.5 rounded-full font-bold transition-all cursor-pointer border ${
+            allChecked
+              ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200'
+              : 'bg-m3-surface text-m3-on-surface-variant border-m3-outline-variant/50 hover:bg-m3-surface-container hover:text-m3-primary'
+          }`}
+          title={allChecked ? 'Batalkan semua centang untuk TP ini' : 'Centang semua siswa untuk TP ini'}
+        >
+          {allChecked ? 'Semua ✓' : 'Centang Semua'}
+        </button>
+      </div>
+
+      {showTooltip && (
+        <div
+          className="absolute z-50 top-full left-1/2 -translate-x-1/2 mt-2 w-72 p-3.5 rounded-xl text-left pointer-events-none shadow-2xl border"
+          style={{
+            backgroundColor: '#0f172a',
+            borderColor: '#334155',
+            color: '#f8fafc',
+            opacity: 1,
+          }}
+        >
+          <div className="flex items-center gap-1.5 font-bold text-amber-400 mb-1.5 text-xs">
+            <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
+            <span>{tp.kode_tp}</span>
+          </div>
+          <p className="text-slate-200 text-[11px] leading-relaxed font-normal">{tp.deskripsi}</p>
+        </div>
+      )}
+    </th>
+  );
+});
+TpHeaderCell.displayName = 'TpHeaderCell';
 
 // Client-side Kurikulum Merdeka description generator
 function generateLocalDeskripsiCapaian(
@@ -135,6 +195,20 @@ export const GradeInput: React.FC = () => {
     savedAt: number;
   } | null>(null);
   const isUserEditingRef = useRef<boolean>(false);
+  const editVersionRef = useRef<number>(0);
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeFormKeyRef = useRef<string>('');
+  useEffect(() => {
+    activeFormKeyRef.current =
+      selectedRombelId && selectedSubjectId ? `grades:${selectedRombelId}:${selectedSubjectId}` : '';
+  }, [selectedRombelId, selectedSubjectId]);
+
+  const cancelPendingAutosave = useCallback(() => {
+    if (autosaveTimerRef.current !== null) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+  }, []);
 
   // Data state
   const [loading, setLoading] = useState<boolean>(false);
@@ -146,14 +220,14 @@ export const GradeInput: React.FC = () => {
   const [tps, setTps] = useState<LearningObjective[]>([]);
   const [studentsGrades, setStudentsGrades] = useState<LocalStudentGrade[]>([]);
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [activeTooltip, setActiveTooltip] = useState<string | null>(null);
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 200);
 
   // Bulk Nilai Akhir Dialog State
   const [isBulkOpen, setIsBulkOpen] = useState<boolean>(false);
   const [bulkScore, setBulkScore] = useState<string>('80');
   const [bulkTarget, setBulkTarget] = useState<'all' | 'empty'>('all');
 
-  // Debounced auto-save draft to IndexedDB (500ms) - Single Composite Document per form
+  // Debounced auto-save draft to IndexedDB (500ms) guarded against stale writes & cross-rombel leaks
   useEffect(() => {
     if (
       !isUserEditingRef.current ||
@@ -164,10 +238,17 @@ export const GradeInput: React.FC = () => {
       return;
     }
 
-    const timer = setTimeout(async () => {
-      const draftKey = `grades:${selectedRombelId}:${selectedSubjectId}`;
+    const targetDraftKey = `grades:${selectedRombelId}:${selectedSubjectId}`;
+    const targetEditVersion = editVersionRef.current;
+
+    cancelPendingAutosave();
+    autosaveTimerRef.current = setTimeout(async () => {
+      autosaveTimerRef.current = null;
+      if (!isUserEditingRef.current || activeFormKeyRef.current !== targetDraftKey) {
+        return;
+      }
       await saveDraft(
-        draftKey,
+        targetDraftKey,
         'grades',
         {
           studentsGrades,
@@ -180,12 +261,18 @@ export const GradeInput: React.FC = () => {
           teacherId: user?.id,
         }
       );
-      setLastDraftSavedAt(new Date());
-      setHasUnsavedDraft(true);
+      if (
+        activeFormKeyRef.current === targetDraftKey &&
+        isUserEditingRef.current &&
+        editVersionRef.current >= targetEditVersion
+      ) {
+        setLastDraftSavedAt(new Date());
+        setHasUnsavedDraft(true);
+      }
     }, 500);
 
-    return () => clearTimeout(timer);
-  }, [studentsGrades, selectedRombelId, selectedSubjectId, tps, user?.id]);
+    return cancelPendingAutosave;
+  }, [studentsGrades, selectedRombelId, selectedSubjectId, tps, user?.id, cancelPendingAutosave]);
 
   // Load initial selections (Rombels, Subjects, Assignments) with offline cache support
   useEffect(() => {
@@ -197,19 +284,18 @@ export const GradeInput: React.FC = () => {
         let myAssignments: TeachingAssignment[] = [];
 
         try {
-          const [rombelRes, subRes] = await Promise.all([
+          const [rombelRes, subRes, assignRes] = await Promise.all([
             masterService.getRombels(),
             masterService.getSubjects(),
+            !isAdmin ? masterService.getMyTeachingAssignments() : Promise.resolve(null),
           ]);
           activeRombels = (rombelRes.rombels || []).filter((r: Rombel) => (r.student_count || 0) > 0);
           subs = subRes.subjects || [];
 
-          // Simpan ke cache lokal untuk antisipasi saat offline
           saveDraft('cache:rombels', 'grades', activeRombels);
           saveDraft('cache:subjects', 'grades', subs);
 
-          if (!isAdmin) {
-            const assignRes = await masterService.getMyTeachingAssignments();
+          if (!isAdmin && assignRes) {
             const activeRombelIds = new Set(activeRombels.map((r: Rombel) => r.id));
             myAssignments = (assignRes.assignments || []).filter((a: TeachingAssignment) =>
               activeRombelIds.has(a.rombel_id)
@@ -285,6 +371,7 @@ export const GradeInput: React.FC = () => {
 
   // Handler when user selects a different rombel (class)
   const handleRombelChange = (newRombelId: string) => {
+    cancelPendingAutosave();
     isUserEditingRef.current = false;
     setDraftFound(null);
     setHasUnsavedDraft(false);
@@ -310,6 +397,7 @@ export const GradeInput: React.FC = () => {
   };
 
   const handleSubjectChange = (newSubjectId: string) => {
+    cancelPendingAutosave();
     isUserEditingRef.current = false;
     setDraftFound(null);
     setHasUnsavedDraft(false);
@@ -329,12 +417,14 @@ export const GradeInput: React.FC = () => {
     }
   }, [availableSubjects, selectedSubjectId]);
 
-  // Track active request to prevent race conditions when switching classes quickly
+  // Track active request & AbortController to prevent race conditions when switching classes quickly
   const activeFetchIdRef = useRef<number>(0);
+  const sheetAbortRef = useRef<AbortController | null>(null);
 
   // Load Grade Sheet when rombel and subject change
   const fetchGradeSheet = useCallback(async () => {
     if (!selectedRombelId || !selectedSubjectId) {
+      sheetAbortRef.current?.abort();
       setStudentsGrades([]);
       setTps([]);
       setDraftFound(null);
@@ -342,8 +432,6 @@ export const GradeInput: React.FC = () => {
       return;
     }
 
-    // Safety guard: If teacher, ensure they are actually assigned to (selectedRombelId, selectedSubjectId)
-    // This prevents any transient mismatched (rombel, subject) from calling the backend and triggering 403 Forbidden.
     if (!isAdmin) {
       const isAssigned = assignments.some(
         (a) => a.rombel_id === selectedRombelId && a.subject_id === selectedSubjectId
@@ -353,15 +441,19 @@ export const GradeInput: React.FC = () => {
       }
     }
 
+    sheetAbortRef.current?.abort();
+    const controller = new AbortController();
+    sheetAbortRef.current = controller;
+
     const currentFetchId = ++activeFetchIdRef.current;
     const draftKey = `grades:${selectedRombelId}:${selectedSubjectId}`;
+    cancelPendingAutosave();
     isUserEditingRef.current = false;
 
     try {
       setLoading(true);
       setError(null);
 
-      // Periksa draf lokal di IndexedDB terlebih dahulu
       const localDraft = await getDraft<{
         studentsGrades: LocalStudentGrade[];
         tps: LearningObjective[];
@@ -372,12 +464,15 @@ export const GradeInput: React.FC = () => {
       try {
         res = await gradeService.getGradeSheet(
           selectedRombelId,
-          selectedSubjectId
+          selectedSubjectId,
+          undefined,
+          controller.signal
         );
-        // Simpan salinan lembar nilai ke master_cache untuk antisipasi offline berikutnya
         saveMasterCache(`grade_sheet:${selectedRombelId}:${selectedSubjectId}`, res);
       } catch (fetchErr: any) {
-        // Jika fetch ke server gagal (offline atau gangguan jaringan)
+        if (isAbortError(fetchErr) || controller.signal.aborted) {
+          return;
+        }
         if (localDraft && localDraft.studentsGrades && localDraft.studentsGrades.length > 0) {
           if (currentFetchId !== activeFetchIdRef.current) return;
           setTps(localDraft.tps || []);
@@ -392,14 +487,12 @@ export const GradeInput: React.FC = () => {
           return;
         }
 
-        // Coba pulihkan dari master_cache jika ada
         const cachedSheet = await getMasterCache<GradeSheetResponse>(`grade_sheet:${selectedRombelId}:${selectedSubjectId}`);
         if (cachedSheet && cachedSheet.students && cachedSheet.students.length > 0) {
           if (currentFetchId !== activeFetchIdRef.current) return;
           res = cachedSheet;
           setSuccessMessage('Mode Offline: Memuat lembar penilaian dari cache lokal komputer Anda.');
         } else {
-          // Fallback kedua: Coba ambil daftar siswa dari master_cache
           const cachedStudents = await getMasterCache<Student[]>(`students:${selectedRombelId}`);
           if (cachedStudents && cachedStudents.length > 0) {
             if (currentFetchId !== activeFetchIdRef.current) return;
@@ -429,13 +522,7 @@ export const GradeInput: React.FC = () => {
         }
       }
 
-      // Pastikan res valid
-      if (!res) {
-        return;
-      }
-
-      // Discard response if a newer request has already been initiated
-      if (currentFetchId !== activeFetchIdRef.current) {
+      if (!res || currentFetchId !== activeFetchIdRef.current || controller.signal.aborted) {
         return;
       }
 
@@ -443,11 +530,9 @@ export const GradeInput: React.FC = () => {
 
       const mapped: LocalStudentGrade[] = (res.students || []).map((st) => {
         const tpMap: Record<string, number> = {};
-        // Initialize all defined subject TPs as 0 (unchecked)
         (res.learning_objectives || []).forEach((tp) => {
           tpMap[tp.id] = 0;
         });
-        // Override with any existing saved scores
         st.tp_scores.forEach((item) => {
           tpMap[item.learning_objective_id] = item.nilai;
         });
@@ -464,7 +549,6 @@ export const GradeInput: React.FC = () => {
         };
       });
 
-      // Jika ada local draft yang tersimpan dari sesi sebelumnya yang belum disinkronkan ke server:
       if (localDraft && localDraft.studentsGrades && localDraft.studentsGrades.length > 0) {
         setDraftFound(localDraft);
       } else {
@@ -474,7 +558,7 @@ export const GradeInput: React.FC = () => {
       setStudentsGrades(mapped);
       setHasUnsavedDraft(false);
     } catch (err: any) {
-      if (currentFetchId !== activeFetchIdRef.current) {
+      if (isAbortError(err) || currentFetchId !== activeFetchIdRef.current) {
         return;
       }
       setError(err.message || 'Gagal mengambil data penilaian');
@@ -483,15 +567,19 @@ export const GradeInput: React.FC = () => {
         setLoading(false);
       }
     }
-  }, [selectedRombelId, selectedSubjectId, isAdmin, assignments, rombels, subjects]);
+  }, [selectedRombelId, selectedSubjectId, isAdmin, assignments, rombels, subjects, cancelPendingAutosave]);
 
   useEffect(() => {
     fetchGradeSheet();
+    return () => {
+      sheetAbortRef.current?.abort();
+    };
   }, [fetchGradeSheet]);
 
   // Handle toggling TP achievement (1 = Tercapai, 0 = Belum)
   const handleToggleTp = useCallback((studentId: string, tpId: string) => {
     isUserEditingRef.current = true;
+    editVersionRef.current += 1;
     setStudentsGrades((prev) =>
       prev.map((student) => {
         if (student.student_id !== studentId) return student;
@@ -511,6 +599,7 @@ export const GradeInput: React.FC = () => {
   // Toggle all students for a specific TP column
   const handleToggleAllForTp = (tpId: string) => {
     isUserEditingRef.current = true;
+    editVersionRef.current += 1;
     setStudentsGrades((prev) => {
       const allChecked = prev.length > 0 && prev.every((s) => (s.tp_scores[tpId] || 0) >= 1);
       const targetVal = allChecked ? 0 : 1;
@@ -527,6 +616,7 @@ export const GradeInput: React.FC = () => {
   // Toggle all TPs for a specific student row
   const handleToggleAllForStudent = useCallback((studentId: string) => {
     isUserEditingRef.current = true;
+    editVersionRef.current += 1;
     setStudentsGrades((prev) =>
       prev.map((s) => {
         if (s.student_id !== studentId) return s;
@@ -547,6 +637,7 @@ export const GradeInput: React.FC = () => {
   // Handle Nilai Akhir input change (0-100)
   const handleNilaiAkhirChange = useCallback((studentId: string, valueStr: string) => {
     isUserEditingRef.current = true;
+    editVersionRef.current += 1;
     let val = parseFloat(valueStr);
     if (isNaN(val)) val = 0;
     if (val < 0) val = 0;
@@ -560,6 +651,7 @@ export const GradeInput: React.FC = () => {
   // Handle manual edit of description
   const handleDescriptionChange = useCallback((studentId: string, desc: string) => {
     isUserEditingRef.current = true;
+    editVersionRef.current += 1;
     setStudentsGrades((prev) =>
       prev.map((s) => (s.student_id === studentId ? { ...s, deskripsi_capaian: desc } : s))
     );
@@ -569,17 +661,20 @@ export const GradeInput: React.FC = () => {
   const handleGenerateDescriptions = async () => {
     if (!selectedSubjectId || studentsGrades.length === 0 || tps.length === 0) return;
 
+    const targetFormKey = `grades:${selectedRombelId}:${selectedSubjectId}`;
+    const tpsSnapshot = tps;
+
     try {
       setGenerating(true);
       setError(null);
       isUserEditingRef.current = true;
+      editVersionRef.current += 1;
 
       if (!isOnline) {
-        // Mode Offline: gunakan local description generator bawaan
         setStudentsGrades((prev) =>
           prev.map((student) => ({
             ...student,
-            deskripsi_capaian: generateLocalDeskripsiCapaian(student, tps),
+            deskripsi_capaian: generateLocalDeskripsiCapaian(student, tpsSnapshot),
           }))
         );
         setSuccessMessage('Deskripsi capaian kompetensi dibuat otomatis (Engine Lokal Offline).');
@@ -591,7 +686,7 @@ export const GradeInput: React.FC = () => {
         const payload = studentsGrades.map((s) => ({
           student_id: s.student_id,
           nilai_akhir: s.nilai_akhir,
-          tp_scores: tps.map((tp) => ({
+          tp_scores: tpsSnapshot.map((tp) => ({
             learning_objective_id: tp.id,
             nilai: s.tp_scores[tp.id] ?? 0,
           })),
@@ -602,15 +697,21 @@ export const GradeInput: React.FC = () => {
           tingkat: currentRombel?.tingkat,
         });
 
+        // Discard response if user switched class/subject while generation was in flight
+        if (activeFormKeyRef.current !== targetFormKey) {
+          return;
+        }
+
         const resultMap = new Map<string, { nilai_akhir: number; deskripsi_capaian: string }>();
         res.results.forEach((r) => resultMap.set(r.student_id, r));
 
+        editVersionRef.current += 1;
         setStudentsGrades((prev) =>
           prev.map((student) => {
             const item = resultMap.get(student.student_id);
             let desc = item?.deskripsi_capaian;
             if (!desc || desc.includes('Belum ada penilaian tujuan pembelajaran')) {
-              desc = generateLocalDeskripsiCapaian(student, tps);
+              desc = generateLocalDeskripsiCapaian(student, tpsSnapshot);
             }
             return {
               ...student,
@@ -622,18 +723,23 @@ export const GradeInput: React.FC = () => {
         setSuccessMessage('Deskripsi capaian kompetensi berhasil dibuat secara otomatis!');
         setTimeout(() => setSuccessMessage(null), 4000);
       } catch {
-        // Fallback ke generator lokal jika server gagal merespons
+        if (activeFormKeyRef.current !== targetFormKey) {
+          return;
+        }
+        editVersionRef.current += 1;
         setStudentsGrades((prev) =>
           prev.map((student) => ({
             ...student,
-            deskripsi_capaian: generateLocalDeskripsiCapaian(student, tps),
+            deskripsi_capaian: generateLocalDeskripsiCapaian(student, tpsSnapshot),
           }))
         );
         setSuccessMessage('Deskripsi capaian dibuat otomatis menggunakan format lokal.');
         setTimeout(() => setSuccessMessage(null), 4000);
       }
     } catch (err: any) {
-      setError(err.message || 'Gagal membuat deskripsi capaian otomatis');
+      if (activeFormKeyRef.current === targetFormKey) {
+        setError(err.message || 'Gagal membuat deskripsi capaian otomatis');
+      }
     } finally {
       setGenerating(false);
     }
@@ -643,6 +749,7 @@ export const GradeInput: React.FC = () => {
   const handleApplyBulkScore = (e: React.FormEvent) => {
     e.preventDefault();
     isUserEditingRef.current = true;
+    editVersionRef.current += 1;
     let val = parseFloat(bulkScore);
     if (isNaN(val)) val = 0;
     if (val < 0) val = 0;
@@ -667,11 +774,16 @@ export const GradeInput: React.FC = () => {
     setTimeout(() => setSuccessMessage(null), 4000);
   };
 
-  // Save all grades (with zero data loss & offline outbox fallback)
+  // Save all grades (with edit-version guard & strict network-only offline fallback)
   const handleSaveGrades = async () => {
     if (!selectedRombelId || !selectedSubjectId || studentsGrades.length === 0) return;
 
     const draftKey = `grades:${selectedRombelId}:${selectedSubjectId}`;
+    const saveVersion = editVersionRef.current;
+    const saveStartedAt = Date.now();
+    // Cancel pending debounced autosave immediately so it cannot resurrect a stale draft after save
+    cancelPendingAutosave();
+
     const payload = {
       rombel_id: selectedRombelId,
       subject_id: selectedSubjectId,
@@ -692,12 +804,12 @@ export const GradeInput: React.FC = () => {
       setSuccessMessage(null);
 
       if (!isOnline) {
-        // Mode Offline: Enqueue langsung ke Outbox
         await enqueueOutbox({
           action: 'SAVE_GRADES',
           endpoint: '/grades/batch',
           method: 'POST',
           payload,
+          draftKey,
         });
 
         await saveDraft(
@@ -715,38 +827,46 @@ export const GradeInput: React.FC = () => {
           }
         );
 
-        setHasUnsavedDraft(false);
-        setDraftFound(null);
-        isUserEditingRef.current = false;
+        if (activeFormKeyRef.current === draftKey && editVersionRef.current === saveVersion) {
+          setHasUnsavedDraft(false);
+          setDraftFound(null);
+          isUserEditingRef.current = false;
+        }
         setSuccessMessage(
           `Data nilai ${studentsGrades.length} siswa berhasil disimpan ke komputer lokal (Offline). Nilai akan otomatis dikirim saat terhubung kembali.`
         );
-        outboxWorker.notifyQueueChanged();
+        void outboxWorker.notifyQueueChanged();
         return;
       }
 
-      // Mode Online: Coba simpan ke server
       try {
         const res = await gradeService.batchSaveGrades(payload);
         setSuccessMessage(`Berhasil menyimpan nilai ${res.saved_count} siswa!`);
         setTimeout(() => setSuccessMessage(null), 5000);
 
-        // Hapus draf karena data sudah permanen di server
-        await deleteDraft(draftKey);
-        setHasUnsavedDraft(false);
-        setDraftFound(null);
-        isUserEditingRef.current = false;
-
-        fetchGradeSheet();
+        // Only delete draft and refresh sheet if no new edits were typed while the save was in flight
+        await deleteDraftIfOlderOrEqual(draftKey, saveStartedAt);
+        if (activeFormKeyRef.current === draftKey && editVersionRef.current === saveVersion) {
+          setHasUnsavedDraft(false);
+          setDraftFound(null);
+          isUserEditingRef.current = false;
+          fetchGradeSheet();
+        }
       } catch (serverErr: any) {
-        // Jika server mati mendadak / timeout saat submit:
-        console.warn('Gagal simpan ke server, beralih ke antrean offline:', serverErr);
+        // Only fall back to offline outbox on genuine network/gateway failures (never 400/401/403/500)
+        if (!isRetryableOfflineError(serverErr)) {
+          setError(serverErr?.message || 'Gagal menyimpan nilai ke server.');
+          return;
+        }
+
+        console.warn('Koneksi terputus saat menyimpan nilai, beralih ke antrean offline:', serverErr);
 
         await enqueueOutbox({
           action: 'SAVE_GRADES',
           endpoint: '/grades/batch',
           method: 'POST',
           payload,
+          draftKey,
         });
 
         await saveDraft(
@@ -764,13 +884,15 @@ export const GradeInput: React.FC = () => {
           }
         );
 
-        setHasUnsavedDraft(false);
-        setDraftFound(null);
-        isUserEditingRef.current = false;
+        if (activeFormKeyRef.current === draftKey && editVersionRef.current === saveVersion) {
+          setHasUnsavedDraft(false);
+          setDraftFound(null);
+          isUserEditingRef.current = false;
+        }
         setSuccessMessage(
           'Koneksi server terganggu saat mengirim. Data nilai telah diamankan ke antrean offline komputer Anda dan akan otomatis disinkronkan.'
         );
-        outboxWorker.notifyQueueChanged();
+        void outboxWorker.notifyQueueChanged();
       }
     } catch (err: any) {
       setError(err.message || 'Gagal menyimpan nilai');
@@ -798,14 +920,24 @@ export const GradeInput: React.FC = () => {
     };
   }, [studentsGrades]);
 
-  // Filter students by search
+  // Filter students by debounced search
   const filteredStudents = useMemo(() => {
-    if (!searchQuery.trim()) return studentsGrades;
-    const q = searchQuery.toLowerCase();
+    if (!debouncedSearchQuery.trim()) return studentsGrades;
+    const q = debouncedSearchQuery.toLowerCase();
     return studentsGrades.filter(
       (s) => s.student_name.toLowerCase().includes(q) || s.nisn?.includes(q)
     );
-  }, [studentsGrades, searchQuery]);
+  }, [studentsGrades, debouncedSearchQuery]);
+
+  // Compute empty-grade count only while bulk fill dialog is open
+  const emptyGradeCount = useMemo(() => {
+    if (!isBulkOpen) return 0;
+    let count = 0;
+    for (let i = 0; i < studentsGrades.length; i += 1) {
+      if (studentsGrades[i].nilai_akhir === 0) count += 1;
+    }
+    return count;
+  }, [isBulkOpen, studentsGrades]);
 
   if (isAdmin) {
     return (
@@ -1158,53 +1290,12 @@ export const GradeInput: React.FC = () => {
                     filteredStudents.length > 0 &&
                     filteredStudents.every((s) => (s.tp_scores[tp.id] || 0) >= 1);
                   return (
-                    <th
+                    <TpHeaderCell
                       key={tp.id}
-                      className="py-3 px-2 min-w-[105px] text-center border-l border-m3-outline-variant/30 relative group select-none"
-                    >
-                      <div className="flex flex-col items-center justify-center gap-1.5">
-                        <div
-                          className="flex items-center gap-1 cursor-pointer"
-                          onMouseEnter={() => setActiveTooltip(tp.id)}
-                          onMouseLeave={() => setActiveTooltip(null)}
-                        >
-                          <span className="font-bold text-xs">{tp.kode_tp}</span>
-                          <HelpCircle className="w-3.5 h-3.5 text-m3-outline group-hover:text-m3-primary" />
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => handleToggleAllForTp(tp.id)}
-                          className={`text-[10px] px-2 py-0.5 rounded-full font-bold transition-all cursor-pointer border ${
-                            allChecked
-                              ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200'
-                              : 'bg-m3-surface text-m3-on-surface-variant border-m3-outline-variant/50 hover:bg-m3-surface-container hover:text-m3-primary'
-                          }`}
-                          title={allChecked ? 'Batalkan semua centang untuk TP ini' : 'Centang semua siswa untuk TP ini'}
-                        >
-                          {allChecked ? 'Semua ✓' : 'Centang Semua'}
-                        </button>
-                      </div>
-
-                      {/* Tooltip */}
-                      {activeTooltip === tp.id && (
-                        <div
-                          className="absolute z-50 top-full left-1/2 -translate-x-1/2 mt-2 w-72 p-3.5 rounded-xl text-left pointer-events-none shadow-2xl border"
-                          style={{
-                            backgroundColor: '#0f172a',
-                            borderColor: '#334155',
-                            color: '#f8fafc',
-                            opacity: 1,
-                          }}
-                        >
-                          <div className="flex items-center gap-1.5 font-bold text-amber-400 mb-1.5 text-xs">
-                            <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
-                            <span>{tp.kode_tp}</span>
-                          </div>
-                          <p className="text-slate-200 text-[11px] leading-relaxed font-normal">{tp.deskripsi}</p>
-                        </div>
-                      )}
-                    </th>
+                      tp={tp}
+                      allChecked={allChecked}
+                      onToggleAll={handleToggleAllForTp}
+                    />
                   );
                 })}
                 <th className="py-3 px-2 w-32 text-center border-l border-m3-outline-variant/30 select-none">
@@ -1346,7 +1437,7 @@ export const GradeInput: React.FC = () => {
                 />
                 <div>
                   <span className="font-bold text-m3-on-surface block">
-                    Hanya Siswa yang Masih Kosong ({studentsGrades.filter((s) => s.nilai_akhir === 0).length} siswa)
+                    Hanya Siswa yang Masih Kosong ({emptyGradeCount} siswa)
                   </span>
                   <span className="text-[10px] text-m3-on-surface-variant">
                     Hanya mengisi siswa yang nilai akhirnya masih 0

@@ -38,7 +38,7 @@ export const SearchableTeacherSelect: React.FC<SearchableTeacherSelectProps> = (
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listboxRef = useRef<HTMLDivElement>(null);
 
-  const dropdownStyle = useDropdownPosition(containerRef, isOpen);
+  const dropdownStyle = useDropdownPosition(containerRef, isOpen, { ignoreRef: listboxRef });
 
   useClickOutside(
     [containerRef, listboxRef],

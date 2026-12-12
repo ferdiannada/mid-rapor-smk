@@ -3,14 +3,17 @@ package controllers
 import (
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/utils"
 )
 
 // -------------------------------------------------------------
@@ -51,13 +54,20 @@ func (ctrl *AdminMasterController) CreateTeachingAssignment(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	sort.Strings(targetRombelIDs)
+
+	db := config.DB.WithContext(c.Request.Context())
 	now := time.Now()
 
 	var createdAssignments []models.TeachingAssignment
 	var skippedCount int
 
 	err := db.Transaction(func(tx *gorm.DB) error {
+		lockKey := fmt.Sprintf("ta:%s:%s", input.GuruID, input.SubjectID)
+		if err := utils.AcquireAdvisoryXactLock(tx, lockKey); err != nil {
+			return err
+		}
+
 		// Bulk check existing assignments for this (guru, subject) across all target rombels in 1 single query
 		var existingList []models.TeachingAssignment
 		if err := tx.Where("guru_id = ? AND subject_id = ? AND rombel_id IN ?", input.GuruID, input.SubjectID, targetRombelIDs).
@@ -90,7 +100,7 @@ func (ctrl *AdminMasterController) CreateTeachingAssignment(c *gin.Context) {
 		}
 
 		if len(createdAssignments) > 0 {
-			if err := tx.CreateInBatches(createdAssignments, 100).Error; err != nil {
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(createdAssignments, 100).Error; err != nil {
 				return err
 			}
 		}
@@ -99,6 +109,10 @@ func (ctrl *AdminMasterController) CreateTeachingAssignment(c *gin.Context) {
 	})
 
 	if err != nil {
+		if utils.IsForeignKeyViolation(err) {
+			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Guru, mata pelajaran, atau rombel tidak ditemukan"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal membuat penugasan mengajar: " + err.Error()})
 		return
 	}
@@ -111,9 +125,7 @@ func (ctrl *AdminMasterController) CreateTeachingAssignment(c *gin.Context) {
 		return
 	}
 
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "dashboard:stats").Err()
-	}
+	utils.InvalidateAssignmentCaches()
 
 	var msg string
 	if len(createdAssignments) == 1 && skippedCount == 0 {
@@ -141,16 +153,14 @@ func (ctrl *AdminMasterController) CreateTeachingAssignment(c *gin.Context) {
 
 func (ctrl *AdminMasterController) DeleteTeachingAssignment(c *gin.Context) {
 	assignID := c.Param("id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	if err := db.Delete(&models.TeachingAssignment{}, "id = ?", assignID).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menghapus penugasan mengajar: " + err.Error()})
 		return
 	}
 
-	if config.RDB != nil {
-		_ = config.RDB.Del(config.RedisCtx, "dashboard:stats").Err()
-	}
+	utils.InvalidateAssignmentCaches()
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "success",

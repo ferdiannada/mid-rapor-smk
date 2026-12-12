@@ -14,10 +14,11 @@ export const gradeService = {
   async getGradeSheet(
     rombelId: string,
     subjectId: string,
-    semesterId?: string
+    semesterId?: string,
+    signal?: AbortSignal
   ): Promise<GradeSheetResponse> {
     const query = semesterId ? `?semester_id=${semesterId}` : '';
-    return api.get<GradeSheetResponse>(`/grades/${rombelId}/${subjectId}${query}`);
+    return api.get<GradeSheetResponse>(`/grades/${rombelId}/${subjectId}${query}`, { signal });
   },
 
   async batchSaveGrades(payload: BatchSaveGradesPayload): Promise<{ message: string; saved_count: number }> {
@@ -48,18 +49,19 @@ export const gradeService = {
   },
 
   // 2. Rekap Matriks Nilai (Wali Kelas)
-  async getRecapMatrix(rombelId: string, semesterId?: string): Promise<RecapMatrixResponse> {
+  async getRecapMatrix(rombelId: string, semesterId?: string, signal?: AbortSignal): Promise<RecapMatrixResponse> {
     const query = semesterId ? `?semester_id=${semesterId}` : '';
-    return api.get<RecapMatrixResponse>(`/wali-kelas/${rombelId}/recap${query}`);
+    return api.get<RecapMatrixResponse>(`/wali-kelas/${rombelId}/recap${query}`, { signal });
   },
 
   // 3. Presensi & Kehadiran
   async getAttendance(
     rombelId: string,
-    semesterId?: string
+    semesterId?: string,
+    signal?: AbortSignal
   ): Promise<{ attendances: AttendanceItem[]; semester: Semester }> {
     const query = semesterId ? `?semester_id=${semesterId}` : '';
-    return api.get(`/attendance/${rombelId}${query}`);
+    return api.get(`/attendance/${rombelId}${query}`, { signal });
   },
 
   async batchSaveAttendance(
@@ -77,10 +79,11 @@ export const gradeService = {
   // 4. Ekstrakurikuler
   async getExtracurriculars(
     rombelId: string,
-    semesterId?: string
+    semesterId?: string,
+    signal?: AbortSignal
   ): Promise<{ extracurriculars: ExtracurricularItem[]; semester: Semester }> {
     const query = semesterId ? `?semester_id=${semesterId}` : '';
-    return api.get(`/extracurriculars/${rombelId}${query}`);
+    return api.get(`/extracurriculars/${rombelId}${query}`, { signal });
   },
 
   async saveExtracurricular(payload: {
@@ -102,10 +105,11 @@ export const gradeService = {
   // 5. Catatan Wali Kelas
   async getWaliNotes(
     rombelId: string,
-    semesterId?: string
+    semesterId?: string,
+    signal?: AbortSignal
   ): Promise<{ notes: WaliNoteItem[]; semester: Semester }> {
     const query = semesterId ? `?semester_id=${semesterId}` : '';
-    return api.get(`/wali-notes/${rombelId}${query}`);
+    return api.get(`/wali-notes/${rombelId}${query}`, { signal });
   },
 
   async batchSaveWaliNotes(

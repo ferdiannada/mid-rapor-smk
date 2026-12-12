@@ -57,7 +57,12 @@ func SanitizeLogoURL(raw string) string {
 		return ""
 	}
 
-	lower := strings.ToLower(u)
+	// Only lowercase the leading 32 bytes instead of allocating a full lowercase copy of a multi-MB base64 data URL.
+	prefixLen := len(u)
+	if prefixLen > 32 {
+		prefixLen = 32
+	}
+	lowerPrefix := strings.ToLower(u[:prefixLen])
 	allowedDataPrefixes := []string{
 		"data:image/png;base64,",
 		"data:image/jpeg;base64,",
@@ -65,12 +70,12 @@ func SanitizeLogoURL(raw string) string {
 		"data:image/webp;base64,",
 	}
 	for _, prefix := range allowedDataPrefixes {
-		if strings.HasPrefix(lower, prefix) {
+		if strings.HasPrefix(lowerPrefix, prefix) {
 			return u
 		}
 	}
 
-	if strings.HasPrefix(lower, "https://") {
+	if strings.HasPrefix(lowerPrefix, "https://") {
 		parsed, err := url.Parse(u)
 		if err == nil && parsed.Scheme == "https" && parsed.Host != "" {
 			return u

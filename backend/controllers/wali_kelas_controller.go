@@ -1,11 +1,14 @@
 package controllers
 
 import (
+	"fmt"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
@@ -32,7 +35,7 @@ func NewWaliKelasController() *WaliKelasController {
 func (ctrl *WaliKelasController) GetRecap(c *gin.Context) {
 	rombelID := c.Param("rombel_id")
 	semesterID := c.Query("semester_id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	if !utils.VerifyWaliKelasOrAdmin(db, c, rombelID) {
 		return
@@ -82,7 +85,7 @@ type AttendanceItemResponse struct {
 func (ctrl *WaliKelasController) GetAttendance(c *gin.Context) {
 	rombelID := c.Param("rombel_id")
 	semesterID := c.Query("semester_id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	if !utils.VerifyWaliKelasOnly(db, c, rombelID) {
 		return
@@ -101,7 +104,13 @@ func (ctrl *WaliKelasController) GetAttendance(c *gin.Context) {
 	}
 
 	var attendances []models.Attendance
-	db.Where("rombel_id = ? AND semester_id = ?", rombelID, sem.ID).Find(&attendances)
+	if len(students) > 0 {
+		studentIDs := make([]string, len(students))
+		for i, s := range students {
+			studentIDs[i] = s.ID
+		}
+		db.Where("student_id IN ? AND semester_id = ?", studentIDs, sem.ID).Find(&attendances)
+	}
 
 	attMap := make(map[string]models.Attendance)
 	for _, a := range attendances {
@@ -153,7 +162,7 @@ func (ctrl *WaliKelasController) BatchSaveAttendance(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	sem, err := services.ResolveSemester(db, input.SemesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester aktif tidak ditemukan"})
@@ -179,8 +188,8 @@ func (ctrl *WaliKelasController) BatchSaveAttendance(c *gin.Context) {
 		validStudents[sid] = true
 	}
 
-	var attendancesToSave []models.Attendance
-	now := time.Now()
+	// Deduplicate by StudentID (last-wins) and sort deterministically to avoid PG 21000 & 40P01 deadlocks
+	dedupAtt := make(map[string]BatchSaveAttendanceItem, len(input.Attendances))
 	for _, item := range input.Attendances {
 		if !validStudents[item.StudentID] {
 			utils.Forbidden(c, "Akses ditolak: Terdapat siswa yang bukan anggota rombel perwalian Anda")
@@ -190,7 +199,20 @@ func (ctrl *WaliKelasController) BatchSaveAttendance(c *gin.Context) {
 			utils.BadRequest(c, "Jumlah ketidakhadiran tidak boleh bernilai negatif")
 			return
 		}
-		att := models.Attendance{
+		dedupAtt[item.StudentID] = item
+	}
+
+	sortedStudentIDs := make([]string, 0, len(dedupAtt))
+	for sid := range dedupAtt {
+		sortedStudentIDs = append(sortedStudentIDs, sid)
+	}
+	sort.Strings(sortedStudentIDs)
+
+	attendancesToSave := make([]models.Attendance, 0, len(sortedStudentIDs))
+	now := time.Now()
+	for _, sid := range sortedStudentIDs {
+		item := dedupAtt[sid]
+		attendancesToSave = append(attendancesToSave, models.Attendance{
 			ID:              uuid.New().String(),
 			StudentID:       item.StudentID,
 			RombelID:        input.RombelID,
@@ -201,36 +223,28 @@ func (ctrl *WaliKelasController) BatchSaveAttendance(c *gin.Context) {
 			InputBy:         currentUserID,
 			CreatedAt:       now,
 			UpdatedAt:       now,
-		}
-		attendancesToSave = append(attendancesToSave, att)
+		})
 	}
 
-	tx := db.Begin()
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		lockKey := fmt.Sprintf("attendance:%s:%s", input.RombelID, sem.ID)
+		if err := utils.AcquireAdvisoryXactLock(tx, lockKey); err != nil {
+			return err
 		}
-	}()
-
-	if len(attendancesToSave) > 0 {
-		err := tx.Clauses(clause.OnConflict{
+		if len(attendancesToSave) == 0 {
+			return nil
+		}
+		return tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{
 				{Name: "student_id"},
 				{Name: "semester_id"},
 			},
 			DoUpdates: clause.AssignmentColumns([]string{
-				"sakit", "izin", "tanpa_keterangan", "input_by", "updated_at",
+				"rombel_id", "sakit", "izin", "tanpa_keterangan", "input_by", "updated_at",
 			}),
 		}).CreateInBatches(attendancesToSave, 100).Error
-		if err != nil {
-			tx.Rollback()
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan batch presensi: " + err.Error()})
-			return
-		}
-	}
-
-	if err := tx.Commit().Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal commit presensi: " + err.Error()})
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan batch presensi: " + err.Error()})
 		return
 	}
 
@@ -244,7 +258,7 @@ func (ctrl *WaliKelasController) BatchSaveAttendance(c *gin.Context) {
 func (ctrl *WaliKelasController) GetExtracurriculars(c *gin.Context) {
 	rombelID := c.Param("rombel_id")
 	semesterID := c.Query("semester_id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	if !utils.VerifyWaliKelasOnly(db, c, rombelID) {
 		return
@@ -286,7 +300,7 @@ func (ctrl *WaliKelasController) SaveExtracurricular(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	sem, err := services.ResolveSemester(db, input.SemesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester aktif tidak ditemukan"})
@@ -305,24 +319,32 @@ func (ctrl *WaliKelasController) SaveExtracurricular(c *gin.Context) {
 	}
 
 	if input.ID != "" {
-		var item models.Extracurricular
-		if err := db.Where("id = ?", input.ID).First(&item).Error; err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data ekstrakurikuler tidak ditemukan"})
+		// Targeted update scoped by id + rombel_id prevents lost updates and deleted-row resurrection
+		now := time.Now()
+		res := db.Model(&models.Extracurricular{}).
+			Where("id = ? AND rombel_id = ?", input.ID, input.RombelID).
+			Updates(map[string]interface{}{
+				"nama_ekskul": input.NamaEkskul,
+				"predikat":    input.Predikat,
+				"keterangan":  input.Keterangan,
+				"input_by":    currentUserID,
+				"updated_at":  now,
+			})
+		if res.Error != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update ekskul: " + res.Error.Error()})
 			return
 		}
-		if item.RombelID != input.RombelID {
+		if res.RowsAffected == 0 {
+			var existing models.Extracurricular
+			if err := db.Select("id, rombel_id").Where("id = ?", input.ID).First(&existing).Error; err != nil {
+				c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Data ekstrakurikuler tidak ditemukan"})
+				return
+			}
 			utils.Forbidden(c, "Akses ditolak: Data ekstrakurikuler tersebut bukan milik rombel perwalian Anda")
 			return
 		}
-		item.NamaEkskul = input.NamaEkskul
-		item.Predikat = input.Predikat
-		item.Keterangan = input.Keterangan
-		item.InputBy = currentUserID
-		item.UpdatedAt = time.Now()
-		if err := db.Save(&item).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal update ekskul: " + err.Error()})
-			return
-		}
+		var item models.Extracurricular
+		_ = db.Where("id = ?", input.ID).First(&item).Error
 		c.JSON(http.StatusOK, gin.H{"status": "success", "message": "Ekstrakurikuler berhasil diperbarui", "extracurricular": item})
 		return
 	}
@@ -358,7 +380,7 @@ func (ctrl *WaliKelasController) SaveExtracurricular(c *gin.Context) {
 
 func (ctrl *WaliKelasController) DeleteExtracurricular(c *gin.Context) {
 	id := c.Param("id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	var item models.Extracurricular
 	if err := db.Where("id = ?", id).First(&item).Error; err != nil {
@@ -395,7 +417,7 @@ type WaliNoteItemResponse struct {
 func (ctrl *WaliKelasController) GetWaliNotes(c *gin.Context) {
 	rombelID := c.Param("rombel_id")
 	semesterID := c.Query("semester_id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	if !utils.VerifyWaliKelasOnly(db, c, rombelID) {
 		return
@@ -414,7 +436,13 @@ func (ctrl *WaliKelasController) GetWaliNotes(c *gin.Context) {
 	}
 
 	var notes []models.WaliKelasNote
-	db.Where("rombel_id = ? AND semester_id = ?", rombelID, sem.ID).Find(&notes)
+	if len(students) > 0 {
+		studentIDs := make([]string, len(students))
+		for i, s := range students {
+			studentIDs[i] = s.ID
+		}
+		db.Where("student_id IN ? AND semester_id = ?", studentIDs, sem.ID).Find(&notes)
+	}
 
 	noteMap := make(map[string]models.WaliKelasNote)
 	for _, n := range notes {
@@ -461,7 +489,7 @@ func (ctrl *WaliKelasController) BatchSaveWaliNotes(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	sem, err := services.ResolveSemester(db, input.SemesterID)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Semester aktif tidak ditemukan"})
@@ -487,14 +515,27 @@ func (ctrl *WaliKelasController) BatchSaveWaliNotes(c *gin.Context) {
 		validStudents[sid] = true
 	}
 
-	var notesToSave []models.WaliKelasNote
-	now := time.Now()
+	// Deduplicate by StudentID (last-wins) and sort deterministically to prevent PG 21000 & 40P01 deadlocks
+	dedupNotes := make(map[string]BatchSaveWaliNotesItem, len(input.Notes))
 	for _, item := range input.Notes {
 		if !validStudents[item.StudentID] {
 			utils.Forbidden(c, "Akses ditolak: Terdapat siswa yang bukan anggota rombel perwalian Anda")
 			return
 		}
-		note := models.WaliKelasNote{
+		dedupNotes[item.StudentID] = item
+	}
+
+	sortedStudentIDs := make([]string, 0, len(dedupNotes))
+	for sid := range dedupNotes {
+		sortedStudentIDs = append(sortedStudentIDs, sid)
+	}
+	sort.Strings(sortedStudentIDs)
+
+	notesToSave := make([]models.WaliKelasNote, 0, len(sortedStudentIDs))
+	now := time.Now()
+	for _, sid := range sortedStudentIDs {
+		item := dedupNotes[sid]
+		notesToSave = append(notesToSave, models.WaliKelasNote{
 			ID:         uuid.New().String(),
 			StudentID:  item.StudentID,
 			RombelID:   input.RombelID,
@@ -503,36 +544,28 @@ func (ctrl *WaliKelasController) BatchSaveWaliNotes(c *gin.Context) {
 			InputBy:    currentUserID,
 			CreatedAt:  now,
 			UpdatedAt:  now,
-		}
-		notesToSave = append(notesToSave, note)
+		})
 	}
 
-	tx := db.Begin()
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		lockKey := fmt.Sprintf("wali_notes:%s:%s", input.RombelID, sem.ID)
+		if err := utils.AcquireAdvisoryXactLock(tx, lockKey); err != nil {
+			return err
 		}
-	}()
-
-	if len(notesToSave) > 0 {
-		err := tx.Clauses(clause.OnConflict{
+		if len(notesToSave) == 0 {
+			return nil
+		}
+		return tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{
 				{Name: "student_id"},
 				{Name: "semester_id"},
 			},
 			DoUpdates: clause.AssignmentColumns([]string{
-				"catatan", "input_by", "updated_at",
+				"rombel_id", "catatan", "input_by", "updated_at",
 			}),
 		}).CreateInBatches(notesToSave, 100).Error
-		if err != nil {
-			tx.Rollback()
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan batch catatan: " + err.Error()})
-			return
-		}
-	}
-
-	if err := tx.Commit().Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal commit catatan wali kelas: " + err.Error()})
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal menyimpan batch catatan: " + err.Error()})
 		return
 	}
 

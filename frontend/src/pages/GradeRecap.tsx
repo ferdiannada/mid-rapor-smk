@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   FileSpreadsheet,
   Award,
@@ -15,6 +15,7 @@ import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
 import { gradeService } from '../services/grade.service';
+import { isAbortError } from '../services/api';
 import {
   Rombel,
   SubjectRecapItem,
@@ -23,6 +24,104 @@ import {
 } from '../types';
 import { SearchableRombelSelect } from '../components/common/SearchableRombelSelect';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
+import { useDebouncedValue } from '../hooks/useDebouncedValue';
+
+interface GradeRecapTableRowProps {
+  student: StudentRecapRow;
+  index: number;
+  subjects: SubjectRecapItem[];
+  onSelectStudent: (student: StudentRecapRow) => void;
+}
+
+const GradeRecapTableRow: React.FC<GradeRecapTableRowProps> = React.memo(
+  ({ student: st, index: idx, subjects, onSelectStudent }) => (
+    <tr className="hover:bg-m3-surface-container/30 transition-colors group">
+      {/* Rank Badge */}
+      <td className="py-3.5 px-3 text-center">
+        {st.peringkat === 1 ? (
+          <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-amber-100 text-amber-900 font-black text-xs shadow-xs">
+            1
+          </span>
+        ) : st.peringkat === 2 ? (
+          <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-slate-200 text-slate-800 font-black text-xs">
+            2
+          </span>
+        ) : st.peringkat === 3 ? (
+          <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-amber-700/20 text-amber-950 font-black text-xs">
+            3
+          </span>
+        ) : st.peringkat > 0 ? (
+          <span className="text-m3-on-surface-variant font-semibold text-xs">{st.peringkat}</span>
+        ) : (
+          <span className="text-m3-outline">-</span>
+        )}
+      </td>
+
+      <td className="py-3.5 px-3 text-center text-m3-outline font-medium">{idx + 1}</td>
+      <td className="py-3.5 px-4 font-bold text-m3-on-surface truncate">{st.student_name}</td>
+      <td className="py-3.5 px-3 text-m3-on-surface-variant font-mono text-[11px]">
+        {st.nisn || '-'}
+      </td>
+
+      {/* Subject Grades */}
+      {subjects.map((sub) => {
+        const g = st.grades[sub.id];
+        const score = g?.nilai_akhir || 0;
+        return (
+          <td
+            key={sub.id}
+            className="py-2 px-2 text-center border-l border-m3-outline-variant/20 font-semibold"
+          >
+            <span
+              className={`inline-block px-2 py-0.5 rounded-full text-xs font-bold ${
+                score >= 85
+                  ? 'text-emerald-900 bg-emerald-50 border border-emerald-200'
+                  : score >= 75
+                  ? 'text-blue-900 bg-blue-50 border border-blue-200'
+                  : score > 0
+                  ? 'text-amber-900 bg-amber-50 border border-amber-200'
+                  : 'text-m3-outline'
+              }`}
+            >
+              {score > 0 ? score : '-'}
+            </span>
+          </td>
+        );
+      })}
+
+      {/* Rata-Rata Siswa */}
+      <td className="py-3.5 px-3 text-center border-l border-m3-outline-variant/30 bg-emerald-50/40">
+        <span
+          className={`inline-block px-2.5 py-1 rounded-full text-xs font-black ${
+            st.rata_rata >= 85
+              ? 'bg-emerald-100 text-emerald-950 border border-emerald-300'
+              : st.rata_rata >= 75
+              ? 'bg-m3-primary-container text-m3-on-primary-container border border-m3-primary/20'
+              : st.rata_rata > 0
+              ? 'bg-amber-100 text-amber-950 border border-amber-300'
+              : 'bg-m3-surface-container text-m3-outline'
+          }`}
+        >
+          {st.rata_rata > 0 ? st.rata_rata : '-'}
+        </span>
+      </td>
+
+      {/* Action button */}
+      <td className="py-3.5 px-3 text-center border-l border-m3-outline-variant/20">
+        <button
+          type="button"
+          onClick={() => onSelectStudent(st)}
+          className="p-2 rounded-full hover:bg-m3-primary/10 text-m3-primary transition-colors cursor-pointer min-h-[36px] min-w-[36px] flex items-center justify-center mx-auto"
+          title="Lihat Rincian & Deskripsi Capaian"
+          aria-label={`Rincian capaian ${st.student_name}`}
+        >
+          <Info className="w-4 h-4" />
+        </button>
+      </td>
+    </tr>
+  )
+);
+GradeRecapTableRow.displayName = 'GradeRecapTableRow';
 
 export const GradeRecap: React.FC = () => {
   const { user } = useAuth();
@@ -38,49 +137,78 @@ export const GradeRecap: React.FC = () => {
   const [students, setStudents] = useState<StudentRecapRow[]>([]);
   const [rombelDetail, setRombelDetail] = useState<Rombel | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 200);
 
   // Selected student for detail dialog
   const [selectedStudent, setSelectedStudent] = useState<StudentRecapRow | null>(null);
+  const handleSelectStudent = useCallback((student: StudentRecapRow) => {
+    setSelectedStudent(student);
+  }, []);
+  const recapFetchIdRef = useRef<number>(0);
+  const recapAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      recapAbortRef.current?.abort();
+    };
+  }, []);
 
   // Load rombels on mount
   useEffect(() => {
+    const controller = new AbortController();
     const fetchRombels = async () => {
       try {
         setLoading(true);
-        const res = await masterService.getRombels();
+        const res = await masterService.getRombels(controller.signal);
+        if (controller.signal.aborted) return;
         const list = (res.rombels || []).filter((r: Rombel) => (r.student_count || 0) > 0);
         setRombels(list);
 
         if (isWaliKelas && user?.wali_kelas_rombel?.id) {
           setSelectedRombelId(user.wali_kelas_rombel.id);
         } else if (list.length > 0) {
-          setSelectedRombelId(list[0].id);
+          setSelectedRombelId((prev) => (prev && list.some((r) => r.id === prev) ? prev : list[0].id));
         }
       } catch (err: any) {
-        setError(err.message || 'Gagal memuat rombongan belajar');
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          setError(err.message || 'Gagal memuat rombongan belajar');
+        }
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     };
 
     fetchRombels();
-  }, [isAdmin, isWaliKelas, user]);
+    return () => controller.abort();
+  }, [isAdmin, isWaliKelas, user?.id, user?.wali_kelas_rombel?.id]);
 
   // Load recap matrix when rombel changes
   const fetchRecap = useCallback(async () => {
     if (!selectedRombelId) return;
 
+    recapAbortRef.current?.abort();
+    const controller = new AbortController();
+    recapAbortRef.current = controller;
+    const fetchId = ++recapFetchIdRef.current;
+
     try {
       setLoading(true);
       setError(null);
-      const res: RecapMatrixResponse = await gradeService.getRecapMatrix(selectedRombelId);
+      const res: RecapMatrixResponse = await gradeService.getRecapMatrix(selectedRombelId, undefined, controller.signal);
+      if (controller.signal.aborted || recapFetchIdRef.current !== fetchId) return;
       setSubjects(res.subjects || []);
       setStudents(res.students || []);
       setRombelDetail(res.rombel || null);
     } catch (err: any) {
-      setError(err.message || 'Gagal memuat rekap nilai siswa');
+      if (!isAbortError(err) && recapFetchIdRef.current === fetchId) {
+        setError(err.message || 'Gagal memuat rekap nilai siswa');
+      }
     } finally {
-      setLoading(false);
+      if (recapFetchIdRef.current === fetchId) {
+        setLoading(false);
+      }
     }
   }, [selectedRombelId]);
 
@@ -106,14 +234,14 @@ export const GradeRecap: React.FC = () => {
     };
   }, [students]);
 
-  // Filter students by search
+  // Filter students by debounced search
   const filteredStudents = useMemo(() => {
-    if (!searchQuery.trim()) return students;
-    const q = searchQuery.toLowerCase();
+    if (!debouncedSearchQuery.trim()) return students;
+    const q = debouncedSearchQuery.toLowerCase();
     return students.filter(
       (s) => s.student_name.toLowerCase().includes(q) || s.nisn?.includes(q)
     );
-  }, [students, searchQuery]);
+  }, [students, debouncedSearchQuery]);
 
   return (
     <div className="space-y-6 max-w-full pb-16">
@@ -291,92 +419,13 @@ export const GradeRecap: React.FC = () => {
                 </tr>
               ) : (
                 filteredStudents.map((st, idx) => (
-                  <tr
+                  <GradeRecapTableRow
                     key={st.student_id}
-                    className="hover:bg-m3-surface-container/30 transition-colors group"
-                  >
-                    {/* Rank Badge */}
-                    <td className="py-3.5 px-3 text-center">
-                      {st.peringkat === 1 ? (
-                        <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-amber-100 text-amber-900 font-black text-xs shadow-xs">
-                          🥇
-                        </span>
-                      ) : st.peringkat === 2 ? (
-                        <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-slate-200 text-slate-800 font-black text-xs">
-                          🥈
-                        </span>
-                      ) : st.peringkat === 3 ? (
-                        <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-amber-700/20 text-amber-950 font-black text-xs">
-                          🥉
-                        </span>
-                      ) : st.peringkat > 0 ? (
-                        <span className="text-m3-on-surface-variant font-semibold text-xs">{st.peringkat}</span>
-                      ) : (
-                        <span className="text-m3-outline">-</span>
-                      )}
-                    </td>
-
-                    <td className="py-3.5 px-3 text-center text-m3-outline font-medium">{idx + 1}</td>
-                    <td className="py-3.5 px-4 font-bold text-m3-on-surface truncate">
-                      {st.student_name}
-                    </td>
-                    <td className="py-3.5 px-3 text-m3-on-surface-variant font-mono text-[11px]">{st.nisn || '-'}</td>
-
-                    {/* Subject Grades */}
-                    {subjects.map((sub) => {
-                      const g = st.grades[sub.id];
-                      const score = g?.nilai_akhir || 0;
-                      return (
-                        <td
-                          key={sub.id}
-                          className="py-2 px-2 text-center border-l border-m3-outline-variant/20 font-semibold"
-                        >
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded-full text-xs font-bold ${
-                              score >= 85
-                                ? 'text-emerald-900 bg-emerald-50 border border-emerald-200'
-                                : score >= 75
-                                ? 'text-blue-900 bg-blue-50 border border-blue-200'
-                                : score > 0
-                                ? 'text-amber-900 bg-amber-50 border border-amber-200'
-                                : 'text-m3-outline'
-                            }`}
-                          >
-                            {score > 0 ? score : '-'}
-                          </span>
-                        </td>
-                      );
-                    })}
-
-                    {/* Rata-Rata Siswa */}
-                    <td className="py-3.5 px-3 text-center border-l border-m3-outline-variant/30 bg-emerald-50/40">
-                      <span
-                        className={`inline-block px-2.5 py-1 rounded-full text-xs font-black ${
-                          st.rata_rata >= 85
-                            ? 'bg-emerald-100 text-emerald-950 border border-emerald-300'
-                            : st.rata_rata >= 75
-                            ? 'bg-m3-primary-container text-m3-on-primary-container border border-m3-primary/20'
-                            : st.rata_rata > 0
-                            ? 'bg-amber-100 text-amber-950 border border-amber-300'
-                            : 'bg-m3-surface-container text-m3-outline'
-                        }`}
-                      >
-                        {st.rata_rata > 0 ? st.rata_rata : '-'}
-                      </span>
-                    </td>
-
-                    {/* Action button */}
-                    <td className="py-3.5 px-3 text-center border-l border-m3-outline-variant/20">
-                      <button
-                        onClick={() => setSelectedStudent(st)}
-                        className="p-2 rounded-full hover:bg-m3-primary/10 text-m3-primary transition-colors cursor-pointer min-h-[36px] min-w-[36px] flex items-center justify-center mx-auto"
-                        title="Lihat Rincian & Deskripsi Capaian"
-                        aria-label={`Rincian capaian ${st.student_name}`}
-                      >
-                        <Info className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </tr>
+                    student={st}
+                    index={idx}
+                    subjects={subjects}
+                    onSelectStudent={handleSelectStudent}
+                  />
                 ))
               )}
             </tbody>

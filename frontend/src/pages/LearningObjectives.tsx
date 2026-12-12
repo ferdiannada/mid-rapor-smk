@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useSearchParams, Link, useNavigate } from 'react-router-dom';
 import {
   Target,
@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
+import { isAbortError } from '../services/api';
 import { LearningObjective, TeachingAssignment, Rombel } from '../types';
 import { M3Button, M3Card, M3TextField, M3Dialog } from '../components/m3';
 
@@ -91,51 +92,60 @@ export const LearningObjectives: React.FC = () => {
     }, 5000);
   };
 
-  const initSelectedItem = useCallback((list: SubjectLevelItem[]) => {
-    if (list.length === 0) {
-      setSelectedKey('');
-      setSelectedSubjectId('');
-      setSelectedTingkat(10);
-      return;
-    }
+  // Capture initial URL selection once so clicking subjects does not trigger master-data refetch
+  const initialQueryRef = useRef({
+    subjectId: searchParams.get('subjectId'),
+    tingkat: searchParams.get('tingkat') ? Number(searchParams.get('tingkat')) : undefined,
+  });
 
-    const querySubId = searchParams.get('subjectId');
-    const queryTingkat = searchParams.get('tingkat') ? Number(searchParams.get('tingkat')) : undefined;
+  const applyInitialSelection = useCallback(
+    (list: SubjectLevelItem[]) => {
+      if (list.length === 0) {
+        setSelectedKey('');
+        setSelectedSubjectId('');
+        setSelectedTingkat(10);
+        return;
+      }
 
-    let target: SubjectLevelItem | undefined;
-    if (querySubId && queryTingkat) {
-      target = list.find((it) => it.subjectId === querySubId && it.tingkat === queryTingkat);
-    }
-    if (!target && querySubId) {
-      target = list.find((it) => it.subjectId === querySubId);
-    }
-    if (!target) {
-      target = list[0];
-    }
+      const { subjectId: querySubId, tingkat: queryTingkat } = initialQueryRef.current;
 
-    setSelectedKey(target.key);
-    setSelectedSubjectId(target.subjectId);
-    setSelectedTingkat(target.tingkat);
-    setSearchParams({ subjectId: target.subjectId, tingkat: String(target.tingkat) }, { replace: true });
-  }, [searchParams, setSearchParams]);
+      let target: SubjectLevelItem | undefined;
+      if (querySubId && queryTingkat) {
+        target = list.find((it) => it.subjectId === querySubId && it.tingkat === queryTingkat);
+      }
+      if (!target && querySubId) {
+        target = list.find((it) => it.subjectId === querySubId);
+      }
+      if (!target) {
+        target = list[0];
+      }
 
-  // 1. Fetch available subjects partitioned by class level (Tingkat)
+      setSelectedKey(target.key);
+      setSelectedSubjectId(target.subjectId);
+      setSelectedTingkat(target.tingkat);
+      setSearchParams({ subjectId: target.subjectId, tingkat: String(target.tingkat) }, { replace: true });
+    },
+    [setSearchParams]
+  );
+
+  // 1. Fetch available subjects partitioned by class level (Tingkat) once per role
   useEffect(() => {
+    const controller = new AbortController();
     const fetchSubjects = async () => {
       try {
         setLoadingSubjects(true);
         if (isAdmin) {
           const [subRes, assignRes, rombelRes] = await Promise.all([
-            masterService.getSubjects(),
-            masterService.getTeachingAssignments().catch(() => ({ assignments: [] as TeachingAssignment[] })),
-            masterService.getRombels().catch(() => ({ rombels: [] as Rombel[] })),
+            masterService.getSubjects(controller.signal),
+            masterService.getTeachingAssignments(controller.signal).catch(() => ({ assignments: [] as TeachingAssignment[] })),
+            masterService.getRombels(controller.signal).catch(() => ({ rombels: [] as Rombel[] })),
           ]);
+          if (controller.signal.aborted) return;
 
           const subjectsList = subRes.subjects || [];
           const assignments: TeachingAssignment[] = assignRes.assignments || [];
           const rombels: Rombel[] = rombelRes.rombels || [];
 
-          // Available school grade levels
           const schoolTingkats = Array.from(
             new Set(rombels.map((r) => resolveTingkat(r.tingkat, r.name)))
           ).sort((a, b) => a - b);
@@ -143,7 +153,6 @@ export const LearningObjectives: React.FC = () => {
 
           const itemMap = new Map<string, SubjectLevelItem>();
 
-          // First populate from existing teaching assignments
           assignments.forEach((a) => {
             if (!a.subject) return;
             const tingkat = resolveTingkat(a.rombel?.tingkat, a.rombel?.name);
@@ -173,7 +182,6 @@ export const LearningObjectives: React.FC = () => {
             }
           });
 
-          // Also ensure subjects without assignments appear for active levels
           subjectsList.forEach((sub) => {
             const hasAny = schoolTingkats.some((t) => itemMap.has(`${sub.id}_${t}`));
             if (!hasAny) {
@@ -202,12 +210,12 @@ export const LearningObjectives: React.FC = () => {
           list.forEach((it) => it.rombelNames.sort());
 
           setItems(list);
-          initSelectedItem(list);
+          applyInitialSelection(list);
         } else {
-          const assignRes = await masterService.getMyTeachingAssignments();
+          const assignRes = await masterService.getMyTeachingAssignments(controller.signal);
+          if (controller.signal.aborted) return;
           const assignments: TeachingAssignment[] = assignRes.assignments || [];
 
-          // Group by (subject_id, tingkat) so each grade level has separate TPs
           const itemMap = new Map<string, SubjectLevelItem>();
           assignments.forEach((a) => {
             if (!a.subject) return;
@@ -245,33 +253,59 @@ export const LearningObjectives: React.FC = () => {
           list.forEach((it) => it.rombelNames.sort());
 
           setItems(list);
-          initSelectedItem(list);
+          applyInitialSelection(list);
         }
       } catch (err: any) {
-        showBanner('error', err.message || 'Gagal memuat mata pelajaran');
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          showBanner('error', err.message || 'Gagal memuat mata pelajaran');
+        }
       } finally {
-        setLoadingSubjects(false);
+        if (!controller.signal.aborted) {
+          setLoadingSubjects(false);
+        }
       }
     };
 
     fetchSubjects();
-  }, [isAdmin, initSelectedItem]);
+    return () => controller.abort();
+  }, [isAdmin, applyInitialSelection]);
 
   // 2. Load TPs when selected subject & tingkat change
+  const tpFetchIdRef = useRef<number>(0);
+  const tpAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      tpAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadTps = useCallback(async (subjectId: string, tingkat: number) => {
     if (!subjectId) {
+      tpAbortRef.current?.abort();
       setTps([]);
       return;
     }
+
+    tpAbortRef.current?.abort();
+    const controller = new AbortController();
+    tpAbortRef.current = controller;
+    const fetchId = ++tpFetchIdRef.current;
+
     try {
       setLoadingTps(true);
-      const res = await masterService.getLearningObjectives(subjectId, undefined, tingkat);
+      const res = await masterService.getLearningObjectives(subjectId, undefined, tingkat, controller.signal);
+      if (controller.signal.aborted || tpFetchIdRef.current !== fetchId) return;
       setTps(res.learning_objectives || []);
     } catch (err: any) {
-      showBanner('error', err.message || 'Gagal memuat Tujuan Pembelajaran');
-      setTps([]);
+      if (!isAbortError(err) && tpFetchIdRef.current === fetchId) {
+        showBanner('error', err.message || 'Gagal memuat Tujuan Pembelajaran');
+        setTps([]);
+      }
     } finally {
-      setLoadingTps(false);
+      if (tpFetchIdRef.current === fetchId) {
+        setLoadingTps(false);
+      }
     }
   }, []);
 

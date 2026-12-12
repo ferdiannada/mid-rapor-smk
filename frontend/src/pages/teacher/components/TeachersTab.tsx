@@ -17,6 +17,7 @@ import {
 import { TeacherItem, Rombel } from '../../../types';
 import { PaginationBar } from '../../../components/common/PaginationBar';
 import { getInitials } from '../../../utils/formatters';
+import { useDebouncedValue } from '../../../hooks/useDebouncedValue';
 
 interface TeachersTabProps {
   teachers: TeacherItem[];
@@ -43,6 +44,7 @@ export const TeachersTab: React.FC<TeachersTabProps> = ({
   getTeacherWaliRombels,
 }) => {
   const [teacherSearch, setTeacherSearch] = useState('');
+  const debouncedTeacherSearch = useDebouncedValue(teacherSearch, 200);
   const [roleFilter, setRoleFilter] = useState<'all' | 'guru' | 'admin'>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [waliFilter, setWaliFilter] = useState<'all' | 'wali' | 'non_wali'>('all');
@@ -64,8 +66,8 @@ export const TeachersTab: React.FC<TeachersTabProps> = ({
   };
 
   const filteredTeachers = useMemo(() => {
+    const search = debouncedTeacherSearch.toLowerCase().trim();
     return teachers.filter((t) => {
-      const search = teacherSearch.toLowerCase().trim();
       const matchSearch =
         !search ||
         t.name.toLowerCase().includes(search) ||
@@ -89,7 +91,7 @@ export const TeachersTab: React.FC<TeachersTabProps> = ({
 
       return matchSearch && matchRole && matchStatus && matchWali;
     });
-  }, [teachers, teacherSearch, roleFilter, statusFilter, waliFilter, getTeacherWaliRombels]);
+  }, [teachers, debouncedTeacherSearch, roleFilter, statusFilter, waliFilter, getTeacherWaliRombels]);
 
   const teacherTotalPages = useMemo(() => {
     if (teacherPageSize <= 0) return 1;

@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -308,49 +306,75 @@ func ShouldIncludeMasterSubject(s models.Subject, tingkat int) bool {
 	return false
 }
 
-// DiscoverRombelSubjects menggabungkan penugasan mengajar, nilai yang telah diinput, dan mapel kurikulum nasional wajib
+// DiscoverRombelSubjects menggabungkan penugasan mengajar, nilai yang telah diinput, dan mapel kurikulum nasional wajib.
 func (s *ReportService) DiscoverRombelSubjects(db *gorm.DB, rombelID string, tingkat int, semesterID string) ([]DiscoveredSubject, error) {
-	// 1. Ambil seluruh Master Subjects sekali (menghindari query berulang di dalam loop)
-	var allMasterSubjects []models.Subject
-	_ = db.Order("kelompok, urutan, nama").Find(&allMasterSubjects).Error
+	return s.DiscoverRombelSubjectsWithGradedIDs(db, rombelID, tingkat, semesterID, nil)
+}
+
+// DiscoverRombelSubjectsWithGradedIDs allows callers that already fetched grades for the rombel
+// (such as CalculateRombelRecap and StreamRombelZipWithContext) to avoid querying grades twice.
+func (s *ReportService) DiscoverRombelSubjectsWithGradedIDs(
+	db *gorm.DB,
+	rombelID string,
+	tingkat int,
+	semesterID string,
+	preloadedGradedSubjectIDs []string,
+) ([]DiscoveredSubject, error) {
+	// 1. Ambil seluruh Master Subjects dari cache (menghindari query & Preload("Subject") berulang)
+	allMasterSubjects, err := GetCachedMasterSubjects(db)
+	if err != nil {
+		return nil, err
+	}
 	masterByID := make(map[string]models.Subject, len(allMasterSubjects))
 	for _, ms := range allMasterSubjects {
 		masterByID[ms.ID] = ms
 	}
 
-	// 2. Ambil Penugasan Mengajar eksisting di rombel ini
+	// 2. Ambil Penugasan Mengajar eksisting di rombel ini untuk semester aktif atau penugasan global
 	var assignments []models.TeachingAssignment
-	db.Preload("Subject").Preload("Guru").
-		Where("rombel_id = ?", rombelID).
-		Find(&assignments)
+	assignQuery := db.
+		Preload("Guru", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name") }).
+		Where("rombel_id = ?", rombelID)
+	if semesterID != "" {
+		assignQuery = assignQuery.Where("(semester_id = ? OR semester_id = '' OR semester_id IS NULL)", semesterID)
+	}
+	if err := assignQuery.Find(&assignments).Error; err != nil {
+		return nil, err
+	}
 
 	discoveredMap := make(map[string]DiscoveredSubject)
 	var discoveredList []DiscoveredSubject
 
 	for _, a := range assignments {
-		if a.Subject != nil && a.Subject.ID != "" {
-			if _, exists := discoveredMap[a.Subject.ID]; !exists {
-				guruName := ""
-				if a.Guru != nil {
-					guruName = a.Guru.Name
-				}
-				item := DiscoveredSubject{
-					Subject:  *a.Subject,
-					GuruNama: guruName,
-				}
-				discoveredMap[a.Subject.ID] = item
-				discoveredList = append(discoveredList, item)
+		subj, ok := masterByID[a.SubjectID]
+		if !ok || subj.ID == "" {
+			continue
+		}
+		if _, exists := discoveredMap[subj.ID]; !exists {
+			guruName := ""
+			if a.Guru != nil {
+				guruName = a.Guru.Name
 			}
+			item := DiscoveredSubject{
+				Subject:  subj,
+				GuruNama: guruName,
+			}
+			discoveredMap[subj.ID] = item
+			discoveredList = append(discoveredList, item)
 		}
 	}
 
-	// 3. Ambil mapel dari nilai yang telah diinput untuk rombel dan semester aktif (tanpa N+1 query)
+	// 3. Ambil mapel dari nilai yang telah diinput untuk rombel dan semester aktif
 	if semesterID != "" {
-		var gradedSubjectIDs []string
-		db.Model(&models.Grade{}).
-			Where("rombel_id = ? AND semester_id = ?", rombelID, semesterID).
-			Distinct("subject_id").
-			Pluck("subject_id", &gradedSubjectIDs)
+		gradedSubjectIDs := preloadedGradedSubjectIDs
+		if gradedSubjectIDs == nil {
+			if err := db.Model(&models.Grade{}).
+				Where("rombel_id = ? AND semester_id = ?", rombelID, semesterID).
+				Distinct("subject_id").
+				Pluck("subject_id", &gradedSubjectIDs).Error; err != nil {
+				return nil, err
+			}
+		}
 
 		for _, sID := range gradedSubjectIDs {
 			if _, exists := discoveredMap[sID]; !exists && sID != "" {
@@ -389,9 +413,11 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 		return nil, fmt.Errorf("semester tidak ditemukan: %w", err)
 	}
 
-	// 2. Get Student with Rombel
+	// 2. Get Student with Rombel (lightweight WaliKelas select)
 	var student models.Student
-	if err := db.Preload("Rombel.WaliKelas").Where("id = ?", studentID).First(&student).Error; err != nil {
+	if err := db.Preload("Rombel").
+		Preload("Rombel.WaliKelas", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name, nip_nik") }).
+		Where("id = ?", studentID).First(&student).Error; err != nil {
 		return nil, fmt.Errorf("siswa tidak ditemukan: %w", err)
 	}
 
@@ -400,20 +426,24 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 		return nil, fmt.Errorf("rombel siswa tidak valid")
 	}
 
-	// 3. Get School Profile (Identitas Sekolah)
+	// 3. Get School Profile from cache (eliminates 5MB TOAST reads per preview/PDF)
 	var schoolProfile models.SchoolProfile
 	hasSchoolProfile := false
-	if err := db.Order("updated_at DESC").First(&schoolProfile).Error; err == nil && schoolProfile.ID != "" {
+	if cachedProfile, found, pErr := GetCachedSchoolProfile(db); pErr == nil && found && cachedProfile != nil {
+		schoolProfile = *cachedProfile
 		hasSchoolProfile = true
 	}
 
-	// 4. Get School Config (Dapodik Config)
+	// 4. Only query fallback DapodikConfig / Admin user if SchoolProfile is missing NPSN or Kepala Sekolah
 	var dConfig models.DapodikConfig
-	db.Where("is_active = true").First(&dConfig)
+	if !hasSchoolProfile || schoolProfile.NPSN == "" {
+		_ = db.Select("id, npsn").Where("is_active = true").First(&dConfig).Error
+	}
 
-	// 5. Get Principal (Admin)
 	var kepsek models.User
-	db.Where("role = ?", models.RoleAdmin).First(&kepsek)
+	if !hasSchoolProfile || schoolProfile.KepalaSekolahNama == "" {
+		_ = db.Select("id, name, nip_nik").Where("role = ?", models.RoleAdmin).First(&kepsek).Error
+	}
 
 	// Determine Fase: Tingkat 10 = Fase E, Tingkat 11-12 = Fase F
 	effectiveTingkat := ResolveEffectiveTingkat(rombel.Tingkat, rombel.Name)
@@ -580,7 +610,8 @@ func (s *ReportService) GetStudentReportData(db *gorm.DB, studentID string, seme
 		}
 	}
 
-	groupedGrades, sortedGrades := GroupGradesByKelompok(reportGrades)
+	preloadedSubjectGroups, _ := GetCachedSubjectGroups(db)
+	groupedGrades, sortedGrades := GroupGradesByKelompok(reportGrades, preloadedSubjectGroups)
 
 	return &StudentReportData{
 		SekolahNama:      sekolahNama,
@@ -968,7 +999,7 @@ func getCompiledReportTemplate() (*template.Template, error) {
 
 	tmpl, err := template.New("rapor").Funcs(template.FuncMap{
 		"add":     func(a, b int) int { return a + b },
-		"safeURL": func(u string) template.URL { return template.URL(utils.SanitizeLogoURL(u)) },
+		"safeURL": func(u string) template.URL { return template.URL(sanitizeTemplateLogoURL(u)) },
 		"cleanFase": func(f string) string {
 			return strings.TrimSpace(strings.TrimPrefix(f, "Fase"))
 		},
@@ -1056,12 +1087,9 @@ func (s *ReportService) GenerateReportHTML(data *StudentReportData) (string, err
 	return buf.String(), nil
 }
 
-// Global system-wide Chrome semaphore to protect server RAM and CPU from thrashing/OOM.
-// Limits total concurrent OS Chrome processes to 3 across all users (both single PDF and batch ZIP).
 var (
-	globalChromeSemaphore = make(chan struct{}, 3)
-	chromeBinPath         string
-	chromeBinOnce         sync.Once
+	chromeBinPath string
+	chromeBinOnce sync.Once
 )
 
 func getChromeBinary() string {
@@ -1077,69 +1105,19 @@ func getChromeBinary() string {
 	return chromeBinPath
 }
 
-// GeneratePDF renders HTML to PDF using headless Chrome with timeout context
+// GeneratePDF renders HTML to PDF using the persistent Chromium CDP pool (interactive single-PDF priority).
 func (s *ReportService) GeneratePDF(htmlContent string) ([]byte, error) {
-	return s.GeneratePDFWithContext(context.Background(), htmlContent)
+	return s.GeneratePDFWithPriority(context.Background(), htmlContent, PDFPrioritySingle)
 }
 
-// GeneratePDFWithContext renders HTML to PDF respecting request cancellation, global semaphore, and RAM disk tmpfs
+// GeneratePDFWithContext renders HTML to PDF respecting request cancellation with single-PDF priority.
 func (s *ReportService) GeneratePDFWithContext(ctx context.Context, htmlContent string) ([]byte, error) {
-	// Acquire from global semaphore with context cancellation support
-	select {
-	case globalChromeSemaphore <- struct{}{}:
-		defer func() { <-globalChromeSemaphore }()
-	case <-ctx.Done():
-		return nil, fmt.Errorf("permintaan render PDF dibatalkan: %w", ctx.Err())
-	}
+	return s.GeneratePDFWithPriority(ctx, htmlContent, PDFPrioritySingle)
+}
 
-	// Prefer /dev/shm (RAM disk tmpfs) on Linux to eliminate physical disk I/O and reduce render latency
-	tempBaseDir := ""
-	if info, err := os.Stat("/dev/shm"); err == nil && info.IsDir() {
-		tempBaseDir = "/dev/shm"
-	}
-
-	tempDir, err := os.MkdirTemp(tempBaseDir, "rapor-pdf-*")
-	if err != nil {
-		return nil, fmt.Errorf("gagal membuat direktori temporer: %w", err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	htmlPath := filepath.Join(tempDir, "input.html")
-	pdfPath := filepath.Join(tempDir, "output.pdf")
-
-	if err := os.WriteFile(htmlPath, []byte(htmlContent), 0644); err != nil {
-		return nil, fmt.Errorf("gagal menulis file HTML temporer: %w", err)
-	}
-
-	chromeBin := getChromeBinary()
-
-	// 20-second timeout context (or derived from parent ctx) to prevent zombie Chrome processes
-	execCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(execCtx, chromeBin,
-		"--headless",
-		"--disable-gpu",
-		"--no-sandbox",
-		"--disable-software-rasterizer",
-		"--print-to-pdf="+pdfPath,
-		"--print-to-pdf-no-header",
-		htmlPath,
-	)
-
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("gagal render PDF via headless chrome: %w (stderr: %s)", err, stderr.String())
-	}
-
-	pdfBytes, err := os.ReadFile(pdfPath)
-	if err != nil {
-		return nil, fmt.Errorf("gagal membaca output PDF: %w", err)
-	}
-
-	return pdfBytes, nil
+// GeneratePDFWithPriority renders HTML to PDF using the persistent Chromium CDP pool with priority lane scheduling.
+func (s *ReportService) GeneratePDFWithPriority(ctx context.Context, htmlContent string, priority PDFPriority) ([]byte, error) {
+	return getDefaultChromePool().RenderPDF(ctx, htmlContent, priority)
 }
 
 // StreamRombelZip streams a ZIP file containing PDFs of all students directly to an io.Writer (e.g. gin ResponseWriter)
@@ -1162,57 +1140,69 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 
 	// 2. Get Rombel with WaliKelas once
 	var rombel models.Rombel
-	if err := db.Preload("WaliKelas").Where("id = ?", rombelID).First(&rombel).Error; err != nil {
+	if err := db.Preload("WaliKelas", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name, nip_nik") }).
+		Where("id = ?", rombelID).First(&rombel).Error; err != nil {
 		return "", fmt.Errorf("rombel tidak ditemukan: %w", err)
 	}
 
-	// 3. Get Students in Rombel
+	// 3. Get active Students in Rombel only
 	var students []models.Student
-	if err := db.Where("rombel_id = ?", rombelID).Order("name ASC").Find(&students).Error; err != nil {
+	if err := db.Where("rombel_id = ? AND is_active = ?", rombelID, true).Order("name ASC").Find(&students).Error; err != nil {
 		return "", fmt.Errorf("gagal mengambil data siswa: %w", err)
 	}
 
 	if len(students) == 0 {
-		return "", fmt.Errorf("tidak ada siswa di rombel ini")
+		return "", fmt.Errorf("tidak ada siswa aktif di rombel ini")
 	}
 
-	// 4. Get School Profile once (Identitas Sekolah)
+	// 4. Get School Profile from cache once
 	var schoolProfile models.SchoolProfile
 	hasSchoolProfile := false
-	if err := db.Order("updated_at DESC").First(&schoolProfile).Error; err == nil && schoolProfile.ID != "" {
+	if cachedProfile, found, pErr := GetCachedSchoolProfile(db); pErr == nil && found && cachedProfile != nil {
+		schoolProfile = *cachedProfile
 		hasSchoolProfile = true
 	}
 
-	// 5. Get School Config (Dapodik Config) once
+	// 5. Only query fallback DapodikConfig / Admin user if SchoolProfile is missing NPSN or Kepala Sekolah
 	var dConfig models.DapodikConfig
-	db.Where("is_active = true").First(&dConfig)
+	if !hasSchoolProfile || schoolProfile.NPSN == "" {
+		_ = db.Select("id, npsn").Where("is_active = true").First(&dConfig).Error
+	}
 
-	// 6. Get Principal once
 	var kepsek models.User
-	db.Where("role = ?", models.RoleAdmin).First(&kepsek)
-
-	// 7. Discover all subjects for this rombel once
-	discoveredSubjects, err := s.DiscoverRombelSubjects(db, rombel.ID, rombel.Tingkat, sem.ID)
-	if err != nil {
-		return "", err
+	if !hasSchoolProfile || schoolProfile.KepalaSekolahNama == "" {
+		_ = db.Select("id, name, nip_nik").Where("role = ?", models.RoleAdmin).First(&kepsek).Error
 	}
 
-	// 8. Pre-fetch Subject Groups once (eliminates N+1 DB queries per student)
-	var preloadedSubjectGroups []models.SubjectGroup
-	if err := db.Order("urutan ASC, kode ASC").Find(&preloadedSubjectGroups).Error; err != nil {
-		preloadedSubjectGroups = nil
-	}
-
-	// 9. Bulk fetch all grades in this rombel & semester (1 query instead of N)
+	// 6. Bulk fetch all grades in this rombel & semester ONCE and reuse graded subject IDs for discovery
 	var allGrades []models.Grade
-	db.Where("rombel_id = ? AND semester_id = ?", rombelID, sem.ID).Find(&allGrades)
+	if err := db.Where("rombel_id = ? AND semester_id = ?", rombelID, sem.ID).Find(&allGrades).Error; err != nil {
+		return "", fmt.Errorf("gagal memuat nilai rombel: %w", err)
+	}
 	studentGradesMap := make(map[string]map[string]models.Grade)
+	gradedSubjectSet := make(map[string]struct{})
+	gradedSubjectIDs := make([]string, 0)
 	for _, g := range allGrades {
 		if _, ok := studentGradesMap[g.StudentID]; !ok {
 			studentGradesMap[g.StudentID] = make(map[string]models.Grade)
 		}
 		studentGradesMap[g.StudentID][g.SubjectID] = g
+		if g.SubjectID != "" {
+			if _, seen := gradedSubjectSet[g.SubjectID]; !seen {
+				gradedSubjectSet[g.SubjectID] = struct{}{}
+				gradedSubjectIDs = append(gradedSubjectIDs, g.SubjectID)
+			}
+		}
 	}
+
+	// 7. Discover all subjects for this rombel once (reusing gradedSubjectIDs to avoid a 2nd grades query)
+	discoveredSubjects, err := s.DiscoverRombelSubjectsWithGradedIDs(db, rombel.ID, rombel.Tingkat, sem.ID, gradedSubjectIDs)
+	if err != nil {
+		return "", err
+	}
+
+	// 8. Pre-fetch Subject Groups from cache once
+	preloadedSubjectGroups, _ := GetCachedSubjectGroups(db)
 
 	// 10. Bulk fetch attendances, extracurriculars, wali notes in this rombel (3 queries instead of 3xN)
 	var allAttendances []models.Attendance
@@ -1348,7 +1338,17 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 		}
 	}
 
-	// 11. Concurrency Semaphore: Max 3 parallel Chrome workers (coordinated with globalChromeSemaphore)
+	// Serve decoded base64 logos once over an ephemeral 127.0.0.1 asset server instead of
+	// cloning 2x 2.67MB base64 strings into every student's HTML document.
+	logoSrv, renderLogoKiri, renderLogoKanan := newZipLogoServer(logoKiri, logoKanan)
+	defer logoSrv.Close()
+
+	// 11. Fixed worker pool with bounded backpressure channel and fail-fast cancellation
+	const workerCount = 3
+	type studentPDFJob struct {
+		idx     int
+		student models.Student
+	}
 	type studentPDFResult struct {
 		idx      int
 		fileName string
@@ -1356,147 +1356,174 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 		err      error
 	}
 
-	resultsChan := make(chan studentPDFResult, len(students))
-	semPool := make(chan struct{}, 3)
+	zipCtx, cancelZip := context.WithCancel(ctx)
+	defer cancelZip()
+
+	jobs := make(chan studentPDFJob)
+	resultsChan := make(chan studentPDFResult, workerCount)
 	var wg sync.WaitGroup
 
-	for idx, student := range students {
-		if ctx.Err() != nil {
-			break
-		}
-
-		wg.Add(1)
-		go func(i int, st models.Student) {
-			defer wg.Done()
-
-			select {
-			case semPool <- struct{}{}:
-				defer func() { <-semPool }()
-			case <-ctx.Done():
-				resultsChan <- studentPDFResult{idx: i, err: ctx.Err()}
-				return
-			}
-
-			if ctx.Err() != nil {
-				resultsChan <- studentPDFResult{idx: i, err: ctx.Err()}
-				return
-			}
-
-			gradeMap := studentGradesMap[st.ID]
-			reportGrades := make([]ReportSubjectGrade, 0, len(discoveredSubjects))
-			for itemIdx, ds := range discoveredSubjects {
-				item := ReportSubjectGrade{
-					No:          itemIdx + 1,
-					SubjectID:   ds.Subject.ID,
-					SubjectNama: ds.Subject.Nama,
-					Kelompok:    ds.Subject.Kelompok,
-					Urutan:      ds.Subject.Urutan,
-					GuruNama:    ds.GuruNama,
-				}
-				if g, exists := gradeMap[ds.Subject.ID]; exists {
-					item.NilaiAkhir = g.NilaiAkhir
-					item.DeskripsiCapaian = g.DeskripsiCapaian
-				} else {
-					item.NilaiAkhir = 0
-					item.DeskripsiCapaian = "Belum dilakukan penilaian capaian pembelajaran."
-				}
-				reportGrades = append(reportGrades, item)
-			}
-
-			att := attendanceMap[st.ID]
-			ekskul := ekskulMap[st.ID]
-			waliNote := notesMap[st.ID]
-
-			groupedGrades, sortedGrades := GroupGradesByKelompok(reportGrades, preloadedSubjectGroups)
-
-			data := &StudentReportData{
-				SekolahNama:      sekolahNama,
-				SekolahNPSN:      npsn,
-				SekolahNSS:       sekolahNSS,
-				SekolahAlamat:    sekolahAlamat,
-				SekolahKelurahan: sekolahKelurahan,
-				SekolahKecamatan: sekolahKecamatan,
-				SekolahKabupaten: sekolahKabupaten,
-				SekolahProvinsi:  sekolahProvinsi,
-				SekolahKodePos:   sekolahKodePos,
-				SekolahTelepon:   sekolahTelepon,
-				SekolahEmail:     sekolahEmail,
-				SekolahWebsite:   sekolahWebsite,
-				KopBaris1:        kopBaris1,
-				KopBaris2:        kopBaris2,
-				KopBaris3:        kopBaris3,
-				LogoKiri:         logoKiri,
-				LogoKanan:        logoKanan,
-				TahunAjaran:      sem.TahunAjaran,
-				Semester:         semesterText,
-				JenisRapor:       "Laporan Hasil Penilaian Tengah Semester (PTS / STS)",
-				Fase:             fase,
-				Kelas:            rombel.Name,
-				Student:          st,
-				WaliKelasNama:    waliName,
-				WaliKelasNIP:     waliNIP,
-				KepsekNama:       kepsekName,
-				KepsekNIP:        kepsekNIP,
-				TanggalCetak:     tanggalCetak,
-				KotaSekolah:      kotaSekolah,
-				Grades:           sortedGrades,
-				GroupedGrades:    groupedGrades,
-				Attendance:       &att,
-				Extracurricular:  ekskul,
-				WaliNote:         &waliNote,
-			}
-
-			if ctx.Err() != nil {
-				resultsChan <- studentPDFResult{idx: i, err: ctx.Err()}
-				return
-			}
-
-			htmlContent, err := s.GenerateReportHTML(data)
-			if err != nil {
-				resultsChan <- studentPDFResult{idx: i, err: err}
-				return
-			}
-
-			if ctx.Err() != nil {
-				resultsChan <- studentPDFResult{idx: i, err: ctx.Err()}
-				return
-			}
-
-			pdfBytes, err := s.GeneratePDFWithContext(ctx, htmlContent)
-			if err != nil {
-				resultsChan <- studentPDFResult{idx: i, err: err}
-				return
-			}
-
-			fileName := fmt.Sprintf("%02d_%s_%s.pdf", i+1, st.Nisn, st.Name)
-			resultsChan <- studentPDFResult{
-				idx:      i,
-				fileName: fileName,
-				pdfBytes: pdfBytes,
-			}
-		}(idx, student)
+	numWorkers := workerCount
+	if len(students) < numWorkers {
+		numWorkers = len(students)
 	}
 
-	zipWriter := zip.NewWriter(out)
-	doneConsumer := make(chan struct{})
-
-	// Stream incrementally to zip writer to avoid accumulating all PDFs in RAM
-	go func() {
-		defer close(doneConsumer)
-		for res := range resultsChan {
-			if res.err == nil && len(res.pdfBytes) > 0 {
-				f, err := zipWriter.Create(res.fileName)
-				if err == nil {
-					_, _ = f.Write(res.pdfBytes)
+	for w := 0; w < numWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				if zipCtx.Err() != nil {
+					return
 				}
+				i := job.idx
+				st := job.student
+
+				gradeMap := studentGradesMap[st.ID]
+				reportGrades := make([]ReportSubjectGrade, 0, len(discoveredSubjects))
+				for itemIdx, ds := range discoveredSubjects {
+					item := ReportSubjectGrade{
+						No:          itemIdx + 1,
+						SubjectID:   ds.Subject.ID,
+						SubjectNama: ds.Subject.Nama,
+						Kelompok:    ds.Subject.Kelompok,
+						Urutan:      ds.Subject.Urutan,
+						GuruNama:    ds.GuruNama,
+					}
+					if g, exists := gradeMap[ds.Subject.ID]; exists {
+						item.NilaiAkhir = g.NilaiAkhir
+						item.DeskripsiCapaian = g.DeskripsiCapaian
+					} else {
+						item.NilaiAkhir = 0
+						item.DeskripsiCapaian = "Belum dilakukan penilaian capaian pembelajaran."
+					}
+					reportGrades = append(reportGrades, item)
+				}
+
+				att := attendanceMap[st.ID]
+				ekskul := ekskulMap[st.ID]
+				waliNote := notesMap[st.ID]
+
+				groupedGrades, sortedGrades := GroupGradesByKelompok(reportGrades, preloadedSubjectGroups)
+
+				data := &StudentReportData{
+					SekolahNama:      sekolahNama,
+					SekolahNPSN:      npsn,
+					SekolahNSS:       sekolahNSS,
+					SekolahAlamat:    sekolahAlamat,
+					SekolahKelurahan: sekolahKelurahan,
+					SekolahKecamatan: sekolahKecamatan,
+					SekolahKabupaten: sekolahKabupaten,
+					SekolahProvinsi:  sekolahProvinsi,
+					SekolahKodePos:   sekolahKodePos,
+					SekolahTelepon:   sekolahTelepon,
+					SekolahEmail:     sekolahEmail,
+					SekolahWebsite:   sekolahWebsite,
+					KopBaris1:        kopBaris1,
+					KopBaris2:        kopBaris2,
+					KopBaris3:        kopBaris3,
+					LogoKiri:         renderLogoKiri,
+					LogoKanan:        renderLogoKanan,
+					TahunAjaran:      sem.TahunAjaran,
+					Semester:         semesterText,
+					JenisRapor:       "Laporan Hasil Penilaian Tengah Semester (PTS / STS)",
+					Fase:             fase,
+					Kelas:            rombel.Name,
+					Student:          st,
+					WaliKelasNama:    waliName,
+					WaliKelasNIP:     waliNIP,
+					KepsekNama:       kepsekName,
+					KepsekNIP:        kepsekNIP,
+					TanggalCetak:     tanggalCetak,
+					KotaSekolah:      kotaSekolah,
+					Grades:           sortedGrades,
+					GroupedGrades:    groupedGrades,
+					Attendance:       &att,
+					Extracurricular:  ekskul,
+					WaliNote:         &waliNote,
+				}
+
+				htmlContent, err := s.GenerateReportHTML(data)
+				if err != nil {
+					select {
+					case resultsChan <- studentPDFResult{idx: i, err: fmt.Errorf("siswa %s: %w", st.Name, err)}:
+					case <-zipCtx.Done():
+					}
+					return
+				}
+
+				pdfBytes, err := s.GeneratePDFWithPriority(zipCtx, htmlContent, PDFPriorityBatch)
+				if err != nil {
+					select {
+					case resultsChan <- studentPDFResult{idx: i, err: fmt.Errorf("siswa %s: %w", st.Name, err)}:
+					case <-zipCtx.Done():
+					}
+					return
+				}
+
+				fileName := fmt.Sprintf("%02d_%s_%s.pdf", i+1, utils.SanitizeFilename(st.Nisn), utils.SanitizeFilename(st.Name))
+				select {
+				case resultsChan <- studentPDFResult{
+					idx:      i,
+					fileName: fileName,
+					pdfBytes: pdfBytes,
+				}:
+				case <-zipCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
+	// Producer feeds fixed worker pool and stops immediately on cancellation
+	go func() {
+		defer close(jobs)
+		for idx, student := range students {
+			select {
+			case jobs <- studentPDFJob{idx: idx, student: student}:
+			case <-zipCtx.Done():
+				return
 			}
 		}
 	}()
 
-	wg.Wait()
-	close(resultsChan)
-	<-doneConsumer
+	go func() {
+		wg.Wait()
+		close(resultsChan)
+	}()
 
+	zipWriter := zip.NewWriter(out)
+	var firstErr error
+	for res := range resultsChan {
+		if firstErr != nil {
+			continue
+		}
+		if res.err != nil {
+			firstErr = res.err
+			cancelZip()
+			continue
+		}
+		if len(res.pdfBytes) == 0 {
+			firstErr = fmt.Errorf("hasil PDF kosong untuk entri %s", res.fileName)
+			cancelZip()
+			continue
+		}
+		f, err := zipWriter.Create(res.fileName)
+		if err != nil {
+			firstErr = fmt.Errorf("gagal membuat entri ZIP %s: %w", res.fileName, err)
+			cancelZip()
+			continue
+		}
+		if _, err := f.Write(res.pdfBytes); err != nil {
+			firstErr = fmt.Errorf("gagal menulis entri ZIP %s: %w", res.fileName, err)
+			cancelZip()
+			continue
+		}
+	}
+
+	if firstErr != nil {
+		return "", fmt.Errorf("proses pembuatan zip gagal: %w", firstErr)
+	}
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("proses pembuatan zip dibatalkan: %w", err)
 	}
@@ -1505,7 +1532,7 @@ func (s *ReportService) StreamRombelZipWithContext(ctx context.Context, db *gorm
 		return "", fmt.Errorf("gagal menyelesaikan file ZIP: %w", err)
 	}
 
-	zipFilename := fmt.Sprintf("Rapor_Mid_%s.zip", rombel.Name)
+	zipFilename := fmt.Sprintf("Rapor_Mid_%s.zip", utils.SanitizeFilename(rombel.Name))
 	return zipFilename, nil
 }
 
@@ -1526,41 +1553,47 @@ func (s *ReportService) GetGradeProgress(db *gorm.DB, semesterID string) ([]Grad
 		return nil, err
 	}
 
-	// 1. Ambil seluruh rombel utama (bukan ekskul)
+	// 1. Ambil seluruh rombel utama (non-ekskul via indexed boolean column; does not exclude SMK Multimedia classes)
 	var rombels []models.Rombel
-	if err := db.Where("name NOT LIKE '%Club%' AND name NOT LIKE '%Voli%' AND name NOT LIKE '%Futsal%' AND name NOT LIKE '%Hadrah%' AND name NOT LIKE '%Badminton%' AND name NOT LIKE '%Multimedia%' AND name NOT LIKE '%Pramuka%'").
+	if err := db.Where("is_ekskul = ?", false).
 		Order("tingkat ASC, name ASC").Find(&rombels).Error; err != nil {
 		return nil, err
 	}
 
-	// Bulk aggregate total students per rombel (eliminates N+1 query)
+	// Bulk aggregate active students per rombel
 	type RombelTotal struct {
 		RombelID string `gorm:"column:rombel_id"`
 		Total    int64  `gorm:"column:total"`
 	}
 	var rombelTotals []RombelTotal
-	db.Model(&models.Student{}).
+	if err := db.Model(&models.Student{}).
 		Select("rombel_id, count(*) as total").
+		Where("is_active = ?", true).
 		Group("rombel_id").
-		Scan(&rombelTotals)
+		Scan(&rombelTotals).Error; err != nil {
+		return nil, err
+	}
 
 	totalStudentsMap := make(map[string]int64, len(rombelTotals))
 	for _, rt := range rombelTotals {
 		totalStudentsMap[rt.RombelID] = rt.Total
 	}
 
-	// Bulk aggregate graded students per rombel + subject in this semester (eliminates N+1 query)
+	// Bulk aggregate graded active students per rombel + subject in this semester
 	type GradedTotal struct {
 		RombelID  string `gorm:"column:rombel_id"`
 		SubjectID string `gorm:"column:subject_id"`
 		Graded    int64  `gorm:"column:graded"`
 	}
 	var gradedTotals []GradedTotal
-	db.Model(&models.Grade{}).
-		Select("rombel_id, subject_id, count(*) as graded").
-		Where("semester_id = ? AND nilai_akhir > 0", sem.ID).
-		Group("rombel_id, subject_id").
-		Scan(&gradedTotals)
+	if err := db.Table("grades").
+		Select("grades.rombel_id, grades.subject_id, COUNT(*) as graded").
+		Joins("JOIN students ON students.id = grades.student_id AND students.is_active = ?", true).
+		Where("grades.semester_id = ? AND grades.nilai_akhir > 0", sem.ID).
+		Group("grades.rombel_id, grades.subject_id").
+		Scan(&gradedTotals).Error; err != nil {
+		return nil, err
+	}
 
 	gradedMap := make(map[string]int64, len(gradedTotals))
 	gradedSubjectsByRombel := make(map[string][]string)
@@ -1570,16 +1603,23 @@ func (s *ReportService) GetGradeProgress(db *gorm.DB, semesterID string) ([]Grad
 		gradedSubjectsByRombel[gt.RombelID] = append(gradedSubjectsByRombel[gt.RombelID], gt.SubjectID)
 	}
 
-	// Bulk load all master subjects and teaching assignments once (eliminates O(Rombels) N+1 queries)
-	var allMasterSubjects []models.Subject
-	_ = db.Order("kelompok, urutan, nama").Find(&allMasterSubjects).Error
+	// Load master subjects from cache & teaching assignments for active/global semester without redundant Subject preload
+	allMasterSubjects, err := GetCachedMasterSubjects(db)
+	if err != nil {
+		return nil, err
+	}
 	masterByID := make(map[string]models.Subject, len(allMasterSubjects))
 	for _, ms := range allMasterSubjects {
 		masterByID[ms.ID] = ms
 	}
 
 	var allAssignments []models.TeachingAssignment
-	_ = db.Preload("Subject").Preload("Guru").Find(&allAssignments).Error
+	if err := db.
+		Preload("Guru", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name") }).
+		Where("semester_id = ? OR semester_id = '' OR semester_id IS NULL", sem.ID).
+		Find(&allAssignments).Error; err != nil {
+		return nil, err
+	}
 	assignmentsByRombel := make(map[string][]models.TeachingAssignment)
 	for _, a := range allAssignments {
 		assignmentsByRombel[a.RombelID] = append(assignmentsByRombel[a.RombelID], a)
@@ -1598,14 +1638,15 @@ func (s *ReportService) GetGradeProgress(db *gorm.DB, semesterID string) ([]Grad
 		discoveredSubjects := make([]DiscoveredSubject, 0)
 
 		for _, a := range assignmentsByRombel[r.ID] {
-			if a.Subject != nil && a.Subject.ID != "" && !seenSubjects[a.Subject.ID] {
-				seenSubjects[a.Subject.ID] = true
+			subj, ok := masterByID[a.SubjectID]
+			if ok && subj.ID != "" && !seenSubjects[subj.ID] {
+				seenSubjects[subj.ID] = true
 				gName := ""
 				if a.Guru != nil {
 					gName = a.Guru.Name
 				}
 				discoveredSubjects = append(discoveredSubjects, DiscoveredSubject{
-					Subject:  *a.Subject,
+					Subject:  subj,
 					GuruNama: gName,
 				})
 			}

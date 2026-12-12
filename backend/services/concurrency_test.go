@@ -3,68 +3,102 @@ package services
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"rapor-smk-backend/models"
 )
 
 // TestConcurrentDapodikSyncLock memverifikasi bahwa penguncian lokal/distributed
-// mencegah 2 proses sinkronisasi berjalan secara bersamaan
+// mencegah 2 proses sinkronisasi berjalan secara bersamaan dan mengembalikan ErrSyncAlreadyInProgress
 func TestConcurrentDapodikSyncLock(t *testing.T) {
+	// Gunakan httptest server dengan delay agar 10 goroutine benar-benar bertabrakan pada lock
+	gate := make(chan struct{})
+	firstEntered := make(chan struct{})
+	var enteredOnce sync.Once
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		enteredOnce.Do(func() { close(firstEntered) })
+		<-gate
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+
 	svc := &DapodikService{
-		BaseURL: "mock",
-		Token:   "mock",
-		NPSN:    "mock",
+		BaseURL: ts.URL,
+		Token:   "test-token",
+		NPSN:    "12345678",
+		Client:  ts.Client(),
 	}
 
 	opts := SyncOptions{
-		DryRun: true,
+		SyncGtk: true,
+		DryRun:  true,
 	}
 
 	const concurrentCalls = 10
-	var successCount int32
+	var acquiredCount int32
 	var blockedCount int32
 	var wg sync.WaitGroup
 
-	startSignal := make(chan struct{})
+	// Luncurkan panggilan pertama dan tunggu hingga benar-benar memegang lock
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := svc.SyncDataWithOptions(opts, "tester-1")
+		if errors.Is(err, ErrSyncAlreadyInProgress) {
+			atomic.AddInt32(&blockedCount, 1)
+		} else {
+			atomic.AddInt32(&acquiredCount, 1)
+		}
+	}()
+	<-firstEntered
 
-	for i := 0; i < concurrentCalls; i++ {
+	// Luncurkan 9 panggilan paralel saat lock sedang dipegang
+	for i := 1; i < concurrentCalls; i++ {
 		wg.Add(1)
-		go func() {
+		go func(idx int) {
 			defer wg.Done()
-			<-startSignal // Sinkronkan peluncuran goroutine secara serentak
-
-			_, err := svc.SyncDataWithOptions(opts, "tester")
-			if err != nil {
+			_, err := svc.SyncDataWithOptions(opts, fmt.Sprintf("tester-%d", idx))
+			if errors.Is(err, ErrSyncAlreadyInProgress) {
 				atomic.AddInt32(&blockedCount, 1)
 			} else {
-				atomic.AddInt32(&successCount, 1)
+				atomic.AddInt32(&acquiredCount, 1)
 			}
-		}()
+		}(i)
 	}
 
-	// Lepas sinyal agar semua goroutine berjalan serempak
-	close(startSignal)
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
 	wg.Wait()
 
-	if successCount == 0 {
-		t.Fatalf("Minimal harus ada 1 panggilan yang berhasil mendapatkan lock")
+	if acquiredCount != 1 {
+		t.Fatalf("expected exactly 1 caller to acquire sync lock, got %d", acquiredCount)
+	}
+	if blockedCount != concurrentCalls-1 {
+		t.Fatalf("expected %d callers to be blocked with ErrSyncAlreadyInProgress, got %d", concurrentCalls-1, blockedCount)
 	}
 
-	if blockedCount == 0 && concurrentCalls > 1 {
-		t.Logf("Catatan: Di lingkungan unit test tanpa delay jaringan, panggilan mungkin berjalan sangat cepat.")
-	}
-
-	// Pastikan setelah selesai, lock dilepas dan panggilan baru berhasil
-	summary, err := svc.SyncDataWithOptions(opts, "tester-post")
+	// Pastikan setelah selesai, lock dilepas dan panggilan baru berhasil (mock dry run)
+	mockSvc := &DapodikService{BaseURL: "mock", Token: "mock", NPSN: "mock"}
+	summary, err := mockSvc.SyncDataWithOptions(SyncOptions{DryRun: true}, "tester-post")
 	if err != nil {
 		t.Errorf("Setelah sinkronisasi selesai, panggilan berikutnya seharusnya berhasil, tetapi error: %v", err)
 	}
 	if summary == nil || summary.Status != "success" {
 		t.Errorf("Expected summary status success, got: %v", summary)
+	}
+	// Pastikan PurgeMock default=false tidak mencantumkan pesan pembersihan mock
+	for _, detail := range summary.Details {
+		if bytes.Contains([]byte(detail), []byte("mockup akan dibersihkan")) {
+			t.Errorf("PurgeMock should be opt-in (false by default), unexpected detail: %s", detail)
+		}
 	}
 }
 

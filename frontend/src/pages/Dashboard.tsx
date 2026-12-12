@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { Link } from 'react-router-dom';
 import {
@@ -17,31 +17,73 @@ import { reportService } from '../services/report.service';
 import { DashboardStats, TeachingAssignment, GradeProgressItem } from '../types';
 import { M3Card, M3Button } from '../components/m3';
 import { Skeleton } from '../components/common/Skeleton';
+import { PaginationBar } from '../components/common/PaginationBar';
 
 export const Dashboard: React.FC = () => {
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
+  const isGuru = user?.role === 'guru';
   const isWaliKelas = Boolean(user?.wali_kelas_rombel);
 
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [myAssignments, setMyAssignments] = useState<TeachingAssignment[]>([]);
   const [progressList, setProgressList] = useState<GradeProgressItem[]>([]);
+  const [progressFilter, setProgressFilter] = useState<'all' | 'incomplete' | 'complete'>('all');
+  const [progressPage, setProgressPage] = useState(1);
+  const [progressPageSize, setProgressPageSize] = useState(12);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const { completeCount, incompleteCount, filteredProgressList } = useMemo(() => {
+    let complete = 0;
+    let incomplete = 0;
+    const filtered: GradeProgressItem[] = [];
+    for (const item of progressList) {
+      if (item.is_complete) {
+        complete += 1;
+      } else {
+        incomplete += 1;
+      }
+      if (
+        progressFilter === 'all' ||
+        (progressFilter === 'complete' && item.is_complete) ||
+        (progressFilter === 'incomplete' && !item.is_complete)
+      ) {
+        filtered.push(item);
+      }
+    }
+    return { completeCount: complete, incompleteCount: incomplete, filteredProgressList: filtered };
+  }, [progressList, progressFilter]);
+
+  const progressTotalPages =
+    progressPageSize > 0 ? Math.max(1, Math.ceil(filteredProgressList.length / progressPageSize)) : 1;
+  const safeProgressPage = Math.min(Math.max(progressPage, 1), progressTotalPages);
+
+  const paginatedProgressList = useMemo(() => {
+    if (progressPageSize <= 0) return filteredProgressList;
+    const start = (safeProgressPage - 1) * progressPageSize;
+    return filteredProgressList.slice(start, start + progressPageSize);
+  }, [filteredProgressList, safeProgressPage, progressPageSize]);
+
+  const handleProgressFilterChange = (next: 'all' | 'incomplete' | 'complete') => {
+    setProgressFilter(next);
+    setProgressPage(1);
+  };
 
   const loadDashboardData = useCallback(async () => {
     setIsLoading(true);
     setError(null);
     try {
-      const [statsRes, progRes] = await Promise.all([
+      const [statsRes, progRes, assignRes] = await Promise.all([
         masterService.getDashboardStats(),
         reportService.getGradeProgress().catch(() => ({ progress: [] })),
+        isGuru
+          ? masterService.getMyTeachingAssignments()
+          : Promise.resolve(null),
       ]);
       setStats(statsRes.stats);
       setProgressList(progRes.progress || []);
-
-      if (user?.role === 'guru') {
-        const assignRes = await masterService.getMyTeachingAssignments();
+      if (assignRes) {
         setMyAssignments(assignRes.assignments || []);
       }
     } catch (err: unknown) {
@@ -50,7 +92,7 @@ export const Dashboard: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [user?.role]);
+  }, [isGuru]);
 
   useEffect(() => {
     loadDashboardData();
@@ -324,65 +366,128 @@ export const Dashboard: React.FC = () => {
       {/* Grade Input Progress Monitoring Widget */}
       {progressList.length > 0 && (
         <div className="space-y-3">
-          <div className="flex items-center justify-between px-1">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1">
             <h2 className="text-xs font-bold text-m3-on-surface-variant uppercase tracking-wider flex items-center gap-2">
               <BarChart3 className="w-4 h-4 text-m3-primary" />
-              <span>Monitoring Pengisian Nilai Mapel</span>
+              <span>Monitoring Pengisian Nilai Mapel ({progressList.length})</span>
             </h2>
-            <Link
-              to="/reports"
-              className="text-xs font-bold text-m3-primary hover:underline"
-            >
-              Lihat Halaman Rapor
-            </Link>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-            {progressList.map((item, idx) => (
-              <div
-                key={idx}
-                className="p-4 rounded-2xl bg-m3-surface border border-m3-outline-variant/30 flex flex-col justify-between space-y-3"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <span className="font-mono text-[10px] font-bold bg-m3-surface-container text-m3-primary px-2 py-0.5 rounded border border-m3-outline-variant/20">
-                      {item.rombel_name}
-                    </span>
-                    <h4 className="text-xs font-bold text-m3-on-surface mt-1 truncate">
-                      {item.subject_name}
-                    </h4>
-                    <p className="text-[10px] text-m3-on-surface-variant truncate">Guru: {item.guru_name}</p>
-                  </div>
-
-                  <span
-                    className={`shrink-0 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                      item.is_complete
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : 'bg-amber-100 text-amber-800'
-                    }`}
-                  >
-                    {item.percentage}%
-                  </span>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between text-[10px] text-m3-on-surface-variant mb-1.5 font-medium">
-                    <span>Progres: {item.graded_students} / {item.total_students} Siswa</span>
-                    <span className="font-semibold">{item.is_complete ? 'Lengkap' : 'Belum Selesai'}</span>
-                  </div>
-                  {/* M3 Linear Progress Bar */}
-                  <div className="w-full bg-m3-surface-container-highest h-1.5 rounded-full overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-all duration-300 ${
-                        item.is_complete ? 'bg-emerald-600' : 'bg-m3-primary'
-                      }`}
-                      style={{ width: `${item.percentage}%` }}
-                    />
-                  </div>
-                </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1 p-1 rounded-full bg-m3-surface-container border border-m3-outline-variant/30">
+                <button
+                  type="button"
+                  aria-pressed={progressFilter === 'all'}
+                  onClick={() => handleProgressFilterChange('all')}
+                  className={`px-3 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
+                    progressFilter === 'all'
+                      ? 'bg-m3-primary text-m3-on-primary'
+                      : 'text-m3-on-surface-variant hover:text-m3-on-surface'
+                  }`}
+                >
+                  Semua ({progressList.length})
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={progressFilter === 'incomplete'}
+                  onClick={() => handleProgressFilterChange('incomplete')}
+                  className={`px-3 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
+                    progressFilter === 'incomplete'
+                      ? 'bg-m3-primary text-m3-on-primary'
+                      : 'text-m3-on-surface-variant hover:text-m3-on-surface'
+                  }`}
+                >
+                  Belum Selesai ({incompleteCount})
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={progressFilter === 'complete'}
+                  onClick={() => handleProgressFilterChange('complete')}
+                  className={`px-3 py-1 rounded-full text-[11px] font-semibold transition-colors cursor-pointer ${
+                    progressFilter === 'complete'
+                      ? 'bg-m3-primary text-m3-on-primary'
+                      : 'text-m3-on-surface-variant hover:text-m3-on-surface'
+                  }`}
+                >
+                  Lengkap ({completeCount})
+                </button>
               </div>
-            ))}
+              <Link
+                to="/reports"
+                className="text-xs font-bold text-m3-primary hover:underline px-1"
+              >
+                Lihat Halaman Rapor
+              </Link>
+            </div>
           </div>
+
+          {paginatedProgressList.length === 0 ? (
+            <M3Card variant="outlined" className="p-6 text-center text-xs text-m3-on-surface-variant">
+              Tidak ada mata pelajaran pada kategori filter ini.
+            </M3Card>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              {paginatedProgressList.map((item, idx) => (
+                <div
+                  key={`${item.rombel_name}-${item.subject_name}-${item.guru_name}-${idx}`}
+                  className="p-4 rounded-2xl bg-m3-surface border border-m3-outline-variant/30 flex flex-col justify-between space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-mono text-[10px] font-bold bg-m3-surface-container text-m3-primary px-2 py-0.5 rounded border border-m3-outline-variant/20">
+                        {item.rombel_name}
+                      </span>
+                      <h4 className="text-xs font-bold text-m3-on-surface mt-1 truncate">
+                        {item.subject_name}
+                      </h4>
+                      <p className="text-[10px] text-m3-on-surface-variant truncate">Guru: {item.guru_name}</p>
+                    </div>
+
+                    <span
+                      className={`shrink-0 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                        item.is_complete
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {item.percentage}%
+                    </span>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-[10px] text-m3-on-surface-variant mb-1.5 font-medium">
+                      <span>Progres: {item.graded_students} / {item.total_students} Siswa</span>
+                      <span className="font-semibold">{item.is_complete ? 'Lengkap' : 'Belum Selesai'}</span>
+                    </div>
+                    {/* M3 Linear Progress Bar */}
+                    <div className="w-full bg-m3-surface-container-highest h-1.5 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          item.is_complete ? 'bg-emerald-600' : 'bg-m3-primary'
+                        }`}
+                        style={{ width: `${item.percentage}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {filteredProgressList.length > 12 && (
+            <PaginationBar
+              currentPage={safeProgressPage}
+              totalPages={progressTotalPages}
+              totalItems={filteredProgressList.length}
+              pageSize={progressPageSize}
+              pageSizeOptions={[12, 24, 48, 0]}
+              itemLabel="mapel"
+              onPageChange={setProgressPage}
+              onPageSizeChange={(size) => {
+                setProgressPageSize(size);
+                setProgressPage(1);
+              }}
+              className="rounded-2xl border border-m3-outline-variant/30"
+            />
+          )}
         </div>
       )}
     </div>

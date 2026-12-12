@@ -1,7 +1,7 @@
 package controllers
 
 import (
-	"fmt"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -9,8 +9,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/utils"
 )
 
 type LearningObjectiveController struct{}
@@ -30,9 +32,15 @@ func verifyTeacherSubjectOrAdmin(db *gorm.DB, c *gin.Context, subjectID string) 
 		c.JSON(http.StatusUnauthorized, gin.H{"status": "error", "message": "Sesi tidak valid"})
 		return false
 	}
-	var count int64
-	db.Model(&models.TeachingAssignment{}).Where("guru_id = ? AND subject_id = ?", userID, subjectID).Count(&count)
-	if count == 0 {
+	var allowed bool
+	if err := db.Raw("SELECT EXISTS(SELECT 1 FROM teaching_assignments WHERE guru_id = ? AND subject_id = ?)", userID, subjectID).Scan(&allowed).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"status":  "error",
+			"message": "Gagal memverifikasi penugasan mata pelajaran",
+		})
+		return false
+	}
+	if !allowed {
 		c.JSON(http.StatusForbidden, gin.H{
 			"status":  "error",
 			"message": "Akses ditolak: Anda tidak ditugaskan mengajar mata pelajaran ini",
@@ -49,7 +57,7 @@ func (ctrl *LearningObjectiveController) GetBySubject(c *gin.Context) {
 	if tingkatStr != "" {
 		tingkat, _ = strconv.Atoi(tingkatStr)
 	}
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	userRole, _ := c.Get("user_role")
 	userID, _ := c.Get("user_id")
@@ -57,38 +65,65 @@ func (ctrl *LearningObjectiveController) GetBySubject(c *gin.Context) {
 	var tps []models.LearningObjective
 
 	if userRole == string(models.RoleGuru) && userID != nil {
-		// Guru mandiri: ambil TP milik guru yang sedang login
-		if tingkat > 0 {
-			db.Where("subject_id = ? AND guru_id = ? AND tingkat = ?", subjectID, userID, tingkat).
-				Order("urutan ASC, kode_tp ASC").
-				Find(&tps)
-			if len(tps) == 0 {
-				db.Where("subject_id = ? AND guru_id = ? AND (tingkat = 0 OR tingkat IS NULL)", subjectID, userID).
-					Order("urutan ASC, kode_tp ASC").
-					Find(&tps)
-			}
-		} else {
-			db.Where("subject_id = ? AND guru_id = ?", subjectID, userID).
-				Order("tingkat ASC, urutan ASC, kode_tp ASC").
-				Find(&tps)
+		// Single query combining teacher-owned and global fallback TPs (replaces up to 4 sequential queries)
+		userIDStr, _ := userID.(string)
+		var allCandidates []models.LearningObjective
+		if err := db.Where("subject_id = ? AND (guru_id = ? OR guru_id IS NULL OR guru_id = '')", subjectID, userIDStr).
+			Order("tingkat ASC, urutan ASC, kode_tp ASC").
+			Find(&allCandidates).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"status":  "error",
+				"message": "Gagal mengambil data tujuan pembelajaran",
+			})
+			return
 		}
 
-		// Fallback: Jika guru belum pernah membuat TP mandiri, tampilkan TP bawaan/global (guru_id NULL atau kosong)
-		if len(tps) == 0 {
-			if tingkat > 0 {
-				db.Where("subject_id = ? AND (guru_id IS NULL OR guru_id = '') AND tingkat = ?", subjectID, tingkat).
-					Order("urutan ASC, kode_tp ASC").
-					Find(&tps)
-				if len(tps) == 0 {
-					db.Where("subject_id = ? AND (guru_id IS NULL OR guru_id = '') AND (tingkat = 0 OR tingkat IS NULL)", subjectID).
-						Order("urutan ASC, kode_tp ASC").
-						Find(&tps)
+		var guruExact, guruGeneral, guruAll []models.LearningObjective
+		var globalExact, globalGeneral, globalAll []models.LearningObjective
+
+		for _, tp := range allCandidates {
+			isTeacherOwned := tp.GuruID != nil && *tp.GuruID == userIDStr
+			if isTeacherOwned {
+				guruAll = append(guruAll, tp)
+				if tingkat > 0 {
+					if tp.Tingkat == tingkat {
+						guruExact = append(guruExact, tp)
+					} else if tp.Tingkat == 0 {
+						guruGeneral = append(guruGeneral, tp)
+					}
 				}
 			} else {
-				db.Where("subject_id = ? AND (guru_id IS NULL OR guru_id = '')", subjectID).
-					Order("tingkat ASC, urutan ASC, kode_tp ASC").
-					Find(&tps)
+				globalAll = append(globalAll, tp)
+				if tingkat > 0 {
+					if tp.Tingkat == tingkat {
+						globalExact = append(globalExact, tp)
+					} else if tp.Tingkat == 0 {
+						globalGeneral = append(globalGeneral, tp)
+					}
+				}
 			}
+		}
+
+		if tingkat > 0 {
+			switch {
+			case len(guruExact) > 0:
+				tps = guruExact
+			case len(guruGeneral) > 0:
+				tps = guruGeneral
+			case len(globalExact) > 0:
+				tps = globalExact
+			default:
+				tps = globalGeneral
+			}
+		} else {
+			if len(guruAll) > 0 {
+				tps = guruAll
+			} else {
+				tps = globalAll
+			}
+		}
+		if tps == nil {
+			tps = []models.LearningObjective{}
 		}
 	} else {
 		// Admin: dapat memfilter dengan query param ?guru_id=... dan ?tingkat=... atau melihat semua
@@ -103,11 +138,16 @@ func (ctrl *LearningObjectiveController) GetBySubject(c *gin.Context) {
 		}
 		if tingkat > 0 {
 			query = query.Where("(tingkat = ? OR tingkat = 0 OR tingkat IS NULL)", tingkat).
-				Order(fmt.Sprintf("(CASE WHEN tingkat = %d THEN 0 ELSE 1 END), urutan ASC, kode_tp ASC", tingkat))
+				Clauses(clause.OrderBy{Expression: clause.Expr{
+					SQL:  "(CASE WHEN tingkat = ? THEN 0 ELSE 1 END), urutan ASC, kode_tp ASC",
+					Vars: []interface{}{tingkat},
+				}})
 		} else {
 			query = query.Order("tingkat ASC, urutan ASC, kode_tp ASC")
 		}
-		if err := query.Preload("Guru").Find(&tps).Error; err != nil {
+		if err := query.Preload("Guru", func(tx *gorm.DB) *gorm.DB {
+			return tx.Select("id, name, email, role")
+		}).Find(&tps).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"status":  "error",
 				"message": "Gagal mengambil data tujuan pembelajaran",
@@ -134,7 +174,7 @@ type CreateTPInput struct {
 
 func (ctrl *LearningObjectiveController) Create(c *gin.Context) {
 	subjectID := c.Param("id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	if !verifyTeacherSubjectOrAdmin(db, c, subjectID) {
 		return
@@ -205,6 +245,13 @@ func (ctrl *LearningObjectiveController) Create(c *gin.Context) {
 	}
 
 	if err := db.Create(&tp).Error; err != nil {
+		if utils.IsUniqueViolation(err) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  "error",
+				"message": "Kode TP '" + input.KodeTP + "' sudah pernah Anda gunakan pada kelas tingkat ini",
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"status":  "error",
 			"message": "Gagal menambahkan Tujuan Pembelajaran: " + err.Error(),
@@ -235,7 +282,7 @@ func (ctrl *LearningObjectiveController) Update(c *gin.Context) {
 		return
 	}
 
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 	var tp models.LearningObjective
 	if err := db.First(&tp, "id = ?", tpID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Tujuan Pembelajaran tidak ditemukan"})
@@ -249,70 +296,117 @@ func (ctrl *LearningObjectiveController) Update(c *gin.Context) {
 	userRole, _ := c.Get("user_role")
 	userID, _ := c.Get("user_id")
 
-	// Jika guru, pastikan hanya mengedit TP miliknya sendiri
-	if userRole != string(models.RoleAdmin) {
-		if tp.GuruID == nil || *tp.GuruID == "" {
+	errNotFound := errors.New("tp_not_found")
+	errForbiddenSystem := errors.New("tp_forbidden_system")
+	errForbiddenOwner := errors.New("tp_forbidden_owner")
+	errDuplicateKode := errors.New("tp_duplicate_kode")
+
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&tp, "id = ?", tpID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound
+			}
+			return err
+		}
+
+		// Jika guru, pastikan hanya mengedit TP miliknya sendiri
+		if userRole != string(models.RoleAdmin) {
+			if tp.GuruID == nil || *tp.GuruID == "" {
+				return errForbiddenSystem
+			}
+			if userID == nil || *tp.GuruID != userID.(string) {
+				return errForbiddenOwner
+			}
+		}
+
+		updates := map[string]interface{}{
+			"updated_at": time.Now(),
+		}
+
+		if input.KodeTP != "" && (input.KodeTP != tp.KodeTP || (input.Tingkat > 0 && input.Tingkat != tp.Tingkat)) {
+			checkTingkat := tp.Tingkat
+			if input.Tingkat > 0 {
+				checkTingkat = input.Tingkat
+			}
+			var dupCount int64
+			dupQuery := tx.Model(&models.LearningObjective{}).
+				Where("id != ? AND subject_id = ? AND kode_tp = ? AND tingkat = ?", tp.ID, tp.SubjectID, input.KodeTP, checkTingkat)
+			if tp.GuruID != nil && *tp.GuruID != "" {
+				dupQuery = dupQuery.Where("guru_id = ?", *tp.GuruID)
+			} else {
+				dupQuery = dupQuery.Where("guru_id IS NULL OR guru_id = ''")
+			}
+			if err := dupQuery.Count(&dupCount).Error; err != nil {
+				return err
+			}
+			if dupCount > 0 {
+				return errDuplicateKode
+			}
+			updates["kode_tp"] = input.KodeTP
+			tp.KodeTP = input.KodeTP
+		}
+
+		if input.Deskripsi != "" {
+			updates["deskripsi"] = input.Deskripsi
+			tp.Deskripsi = input.Deskripsi
+		}
+		if input.Urutan > 0 {
+			updates["urutan"] = input.Urutan
+			tp.Urutan = input.Urutan
+		}
+		if input.Tingkat > 0 {
+			updates["tingkat"] = input.Tingkat
+			tp.Tingkat = input.Tingkat
+			fase := input.Fase
+			if fase == "" {
+				if input.Tingkat == 10 {
+					fase = "Fase E"
+				} else {
+					fase = "Fase F"
+				}
+			}
+			updates["fase"] = fase
+			tp.Fase = fase
+		} else if input.Fase != "" {
+			updates["fase"] = input.Fase
+			tp.Fase = input.Fase
+		}
+
+		res := tx.Model(&models.LearningObjective{}).Where("id = ?", tpID).Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"status": "error", "message": "Tujuan Pembelajaran tidak ditemukan"})
+			return
+		}
+		if errors.Is(err, errForbiddenSystem) {
 			c.JSON(http.StatusForbidden, gin.H{
 				"status":  "error",
 				"message": "Akses ditolak: Tujuan Pembelajaran bawaan sistem tidak dapat diubah oleh guru. Silakan tambahkan TP mandiri baru.",
 			})
 			return
 		}
-		if userID == nil || *tp.GuruID != userID.(string) {
+		if errors.Is(err, errForbiddenOwner) {
 			c.JSON(http.StatusForbidden, gin.H{
 				"status":  "error",
 				"message": "Akses ditolak: Anda hanya dapat mengubah Tujuan Pembelajaran milik Anda sendiri",
 			})
 			return
 		}
-	}
-
-	// Validasi kode TP jika diubah atau tingkat diubah
-	if input.KodeTP != "" && (input.KodeTP != tp.KodeTP || (input.Tingkat > 0 && input.Tingkat != tp.Tingkat)) {
-		checkTingkat := tp.Tingkat
-		if input.Tingkat > 0 {
-			checkTingkat = input.Tingkat
-		}
-		var dupCount int64
-		dupQuery := db.Model(&models.LearningObjective{}).
-			Where("id != ? AND subject_id = ? AND kode_tp = ? AND tingkat = ?", tp.ID, tp.SubjectID, input.KodeTP, checkTingkat)
-		if tp.GuruID != nil && *tp.GuruID != "" {
-			dupQuery = dupQuery.Where("guru_id = ?", *tp.GuruID)
-		} else {
-			dupQuery = dupQuery.Where("guru_id IS NULL OR guru_id = ''")
-		}
-		dupQuery.Count(&dupCount)
-		if dupCount > 0 {
+		if errors.Is(err, errDuplicateKode) || utils.IsUniqueViolation(err) {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"status":  "error",
 				"message": "Kode TP '" + input.KodeTP + "' sudah pernah Anda gunakan pada kelas tingkat ini",
 			})
 			return
 		}
-		tp.KodeTP = input.KodeTP
-	}
-
-	if input.Deskripsi != "" {
-		tp.Deskripsi = input.Deskripsi
-	}
-	if input.Urutan > 0 {
-		tp.Urutan = input.Urutan
-	}
-	if input.Tingkat > 0 {
-		tp.Tingkat = input.Tingkat
-		if input.Fase != "" {
-			tp.Fase = input.Fase
-		} else if input.Tingkat == 10 {
-			tp.Fase = "Fase E"
-		} else {
-			tp.Fase = "Fase F"
-		}
-	} else if input.Fase != "" {
-		tp.Fase = input.Fase
-	}
-	tp.UpdatedAt = time.Now()
-
-	if err := db.Save(&tp).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Gagal memperbarui Tujuan Pembelajaran"})
 		return
 	}
@@ -326,7 +420,7 @@ func (ctrl *LearningObjectiveController) Update(c *gin.Context) {
 
 func (ctrl *LearningObjectiveController) Delete(c *gin.Context) {
 	tpID := c.Param("id")
-	db := config.DB
+	db := config.DB.WithContext(c.Request.Context())
 
 	var tp models.LearningObjective
 	if err := db.First(&tp, "id = ?", tpID).Error; err != nil {

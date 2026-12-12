@@ -1,17 +1,16 @@
 package controllers
 
 import (
-	"encoding/json"
+	"context"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"golang.org/x/sync/singleflight"
 	"rapor-smk-backend/config"
 	"rapor-smk-backend/models"
+	"rapor-smk-backend/services"
+	"rapor-smk-backend/utils"
 )
-
-var dashboardSF singleflight.Group
 
 type DashboardController struct{}
 
@@ -20,78 +19,73 @@ func NewDashboardController() *DashboardController {
 }
 
 func (ctrl *DashboardController) GetStats(c *gin.Context) {
-	// Try Redis cache for general stats
 	type DashboardStats struct {
-		TotalTeachers   int64            `json:"total_teachers"`
-		TotalStudents   int64            `json:"total_students"`
-		TotalRombels    int64            `json:"total_rombels"`
-		TotalSubjects   int64            `json:"total_subjects"`
-		ActiveSemester  *models.Semester `json:"active_semester"`
-		MyAssignments   int64            `json:"my_assignments"`
-		MyStudentReach  int64            `json:"my_student_reach"`
+		TotalTeachers  int64            `json:"total_teachers"`
+		TotalStudents  int64            `json:"total_students"`
+		TotalRombels   int64            `json:"total_rombels"`
+		TotalSubjects  int64            `json:"total_subjects"`
+		ActiveSemester *models.Semester `json:"active_semester"`
+		MyAssignments  int64            `json:"my_assignments"`
+		MyStudentReach int64            `json:"my_student_reach"`
 	}
 
-	db := config.DB
-	var stats DashboardStats
+	db := config.DB.WithContext(c.Request.Context())
 
-	// Check Redis cache for overall numbers
-	cacheKey := "dashboard:stats"
-	cached := false
-	if config.RDB != nil {
-		if raw, err := config.RDB.Get(config.RedisCtx, cacheKey).Result(); err == nil {
-			if json.Unmarshal([]byte(raw), &stats) == nil {
-				cached = true
-			}
+	stats, _, err := utils.CacheGetOrLoadCtx(c.Request.Context(), utils.CacheKeyDashboardStats, 5*time.Minute, func(ctx context.Context) (DashboardStats, error) {
+		loadDB := config.DB.WithContext(ctx)
+		var s DashboardStats
+		if err := loadDB.Model(&models.User{}).Where("role = ?", models.RoleGuru).Count(&s.TotalTeachers).Error; err != nil {
+			return DashboardStats{}, err
 		}
-	}
+		if err := loadDB.Model(&models.Student{}).Where("is_active = ?", true).Count(&s.TotalStudents).Error; err != nil {
+			return DashboardStats{}, err
+		}
+		if err := loadDB.Model(&models.Rombel{}).Count(&s.TotalRombels).Error; err != nil {
+			return DashboardStats{}, err
+		}
+		if err := loadDB.Model(&models.Subject{}).Count(&s.TotalSubjects).Error; err != nil {
+			return DashboardStats{}, err
+		}
 
-	if !cached {
-		v, err, _ := dashboardSF.Do(cacheKey, func() (interface{}, error) {
-			var s DashboardStats
-			db.Model(&models.User{}).Where("role = ?", models.RoleGuru).Count(&s.TotalTeachers)
-			db.Model(&models.Student{}).Count(&s.TotalStudents)
-			db.Model(&models.Rombel{}).Count(&s.TotalRombels)
-			db.Model(&models.Subject{}).Count(&s.TotalSubjects)
-
-			var activeSem models.Semester
-			if err := db.Where("is_active = ?", true).First(&activeSem).Error; err == nil {
-				s.ActiveSemester = &activeSem
-			}
-
-			if config.RDB != nil {
-				if data, err := json.Marshal(s); err == nil {
-					_ = config.RDB.Set(config.RedisCtx, cacheKey, string(data), 5*time.Minute).Err()
-				}
-			}
-			return s, nil
+		if activeSem, semErr := services.ResolveSemester(loadDB, ""); semErr == nil && activeSem != nil {
+			s.ActiveSemester = activeSem
+		}
+		return s, nil
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"status":  "error",
+			"message": "Gagal memuat statistik dashboard",
 		})
-		if err == nil && v != nil {
-			stats = v.(DashboardStats)
-		}
+		return
 	}
 
-	// User-specific stats
+	// User-specific stats (lightweight rombel_id pluck + active student count)
 	userID, exists := c.Get("user_id")
 	if exists {
 		userIDStr, _ := userID.(string)
-		var myAssignments []models.TeachingAssignment
-		db.Where("guru_id = ?", userIDStr).Find(&myAssignments)
-		stats.MyAssignments = int64(len(myAssignments))
+		var assignedRombelIDs []string
+		if err := db.Model(&models.TeachingAssignment{}).
+			Where("guru_id = ?", userIDStr).
+			Pluck("rombel_id", &assignedRombelIDs).Error; err == nil {
+			stats.MyAssignments = int64(len(assignedRombelIDs))
 
-		// Student reach (eliminates N+1 query via single IN query)
-		rombelIDs := make([]string, 0)
-		seen := make(map[string]bool)
-		for _, a := range myAssignments {
-			if !seen[a.RombelID] {
-				seen[a.RombelID] = true
-				rombelIDs = append(rombelIDs, a.RombelID)
+			rombelIDs := make([]string, 0, len(assignedRombelIDs))
+			seen := make(map[string]bool, len(assignedRombelIDs))
+			for _, rid := range assignedRombelIDs {
+				if rid != "" && !seen[rid] {
+					seen[rid] = true
+					rombelIDs = append(rombelIDs, rid)
+				}
 			}
+			var totalReach int64
+			if len(rombelIDs) > 0 {
+				db.Model(&models.Student{}).
+					Where("rombel_id IN ? AND is_active = ?", rombelIDs, true).
+					Count(&totalReach)
+			}
+			stats.MyStudentReach = totalReach
 		}
-		var totalReach int64
-		if len(rombelIDs) > 0 {
-			db.Model(&models.Student{}).Where("rombel_id IN ?", rombelIDs).Count(&totalReach)
-		}
-		stats.MyStudentReach = totalReach
 	}
 
 	c.JSON(http.StatusOK, gin.H{

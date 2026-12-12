@@ -30,7 +30,8 @@ func InitDB(cfg *Config) {
 			Logger:                 logger.Default.LogMode(gormLogLevel),
 			SkipDefaultTransaction: true,
 			NowFunc:                func() time.Time { return time.Now() },
-			PrepareStmt:            true,
+			// Rely on pgx/v5 per-connection statement cache instead of GORM's unbounded global PreparedStmtDB map
+			PrepareStmt: false,
 		})
 		if err == nil {
 			break
@@ -46,11 +47,35 @@ func InitDB(cfg *Config) {
 	if err != nil {
 		log.Fatalf("Failed to obtain *sql.DB: %v", err)
 	}
-	sqlDB.SetMaxOpenConns(100)
-	sqlDB.SetMaxIdleConns(25)
+	maxOpen := cfg.DBMaxOpenConns
+	if maxOpen <= 0 {
+		maxOpen = 40
+	}
+	maxIdle := cfg.DBMaxIdleConns
+	if maxIdle <= 0 || maxIdle > maxOpen {
+		maxIdle = maxOpen / 3
+		if maxIdle < 5 {
+			maxIdle = 5
+		}
+	}
+	sqlDB.SetMaxOpenConns(maxOpen)
+	sqlDB.SetMaxIdleConns(maxIdle)
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 
-	log.Printf("Connected to PostgreSQL %s:%d/%s (env=%s)", cfg.DBHost, cfg.DBPort, cfg.DBName, cfg.AppEnv)
+	log.Printf("Connected to PostgreSQL %s:%d/%s (env=%s, maxOpen=%d, maxIdle=%d)", cfg.DBHost, cfg.DBPort, cfg.DBName, cfg.AppEnv, maxOpen, maxIdle)
+}
 
+func CloseDB() {
+	if DB == nil {
+		return
+	}
+	sqlDB, err := DB.DB()
+	if err != nil {
+		log.Printf("Warning: gagal memperoleh *sql.DB saat shutdown: %v", err)
+		return
+	}
+	if err := sqlDB.Close(); err != nil {
+		log.Printf("Warning: gagal menutup koneksi PostgreSQL: %v", err)
+	}
 }

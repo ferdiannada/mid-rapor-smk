@@ -9,6 +9,7 @@ import { Navbar } from './components/Navbar';
 import { MobileBottomNav } from './components/layout/MobileBottomNav';
 import { InPlaceReauthModal } from './components/common/InPlaceReauthModal';
 import { SyncProgressWidget } from './components/common/SyncProgressWidget';
+import { PwaUpdatePrompt } from './components/common/PwaUpdatePrompt';
 
 // Helper untuk menangani chunk load error saat deployment versi baru
 function lazyRetry<T extends React.ComponentType<any>>(
@@ -102,19 +103,19 @@ const ProtectedLayout: React.FC<{ children: React.ReactNode }> = ({ children }) 
   }, [location.pathname]);
 
   useEffect(() => {
-    const handleScroll = () => {
-      if (mainRef.current) {
-        setIsScrolled(mainRef.current.scrollTop > 10);
-      }
-    };
+    if (isLoading || !isAuthenticated) return;
     const mainEl = mainRef.current;
-    if (mainEl) {
-      mainEl.addEventListener('scroll', handleScroll);
-    }
-    return () => {
-      if (mainEl) mainEl.removeEventListener('scroll', handleScroll);
+    if (!mainEl) return;
+
+    const handleScroll = () => {
+      setIsScrolled(mainEl.scrollTop > 10);
     };
-  }, []);
+    handleScroll();
+    mainEl.addEventListener('scroll', handleScroll, { passive: true });
+    return () => {
+      mainEl.removeEventListener('scroll', handleScroll);
+    };
+  }, [isLoading, isAuthenticated]);
 
   if (isLoading) {
     return (
@@ -407,6 +408,7 @@ export const App: React.FC = () => {
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
             </Suspense>
+            <PwaUpdatePrompt />
           </AuthProvider>
         </ToastProvider>
       </BrowserRouter>

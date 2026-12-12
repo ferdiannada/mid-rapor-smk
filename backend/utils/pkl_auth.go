@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"errors"
 	"strings"
 	"unicode"
 
@@ -121,22 +122,45 @@ func GetUserK3JurusanCodes(db *gorm.DB, userID string) []string {
 	return codes
 }
 
+// getUserK3JurusanCodesCtx memoizes K3 jurusan codes within a single gin request.
+func getUserK3JurusanCodesCtx(db *gorm.DB, c *gin.Context, userID string) []string {
+	if c != nil {
+		if v, ok := c.Get("k3_codes:" + userID); ok {
+			if codes, valid := v.([]string); valid {
+				return codes
+			}
+		}
+	}
+	codes := GetUserK3JurusanCodes(db, userID)
+	if c != nil {
+		c.Set("k3_codes:"+userID, codes)
+	}
+	return codes
+}
+
 // IsUserPklPembimbing checks if the user supervises at least one PKL group in the given semester
-// (or across any semester if semesterID is empty).
+// (or across any semester if semesterID is empty) using an EXISTS short-circuit query.
 func IsUserPklPembimbing(db *gorm.DB, userID string, semesterID string) bool {
 	if db == nil || userID == "" {
 		return false
 	}
-	query := db.Model(&models.PklGroup{}).Where("pembimbing_id = ?", userID)
+	var exists bool
+	var err error
 	if semesterID != "" {
-		query = query.Where("semester_id = ?", semesterID)
+		err = db.Raw(
+			"SELECT EXISTS(SELECT 1 FROM pkl_groups WHERE pembimbing_id = ? AND semester_id = ?)",
+			userID, semesterID,
+		).Scan(&exists).Error
+	} else {
+		err = db.Raw(
+			"SELECT EXISTS(SELECT 1 FROM pkl_groups WHERE pembimbing_id = ?)",
+			userID,
+		).Scan(&exists).Error
 	}
-	var count int64
-	query.Count(&count)
-	return count > 0
+	return err == nil && exists
 }
 
-// VerifyAdminOrK3 verifies the caller is either Admin or an assigned K3 teacher.
+// VerifyAdminOrK3 verifies the caller is either Admin or an assigned K3 teacher (memoized per request).
 func VerifyAdminOrK3(db *gorm.DB, c *gin.Context) (isAdmin bool, k3Codes []string, ok bool) {
 	userRole, _ := c.Get("user_role")
 	if userRole == string(models.RoleAdmin) {
@@ -150,7 +174,7 @@ func VerifyAdminOrK3(db *gorm.DB, c *gin.Context) (isAdmin bool, k3Codes []strin
 		return false, nil, false
 	}
 
-	codes := GetUserK3JurusanCodes(db, userIDStr)
+	codes := getUserK3JurusanCodesCtx(db, c, userIDStr)
 	if len(codes) == 0 {
 		Forbidden(c, "Akses ditolak: Hanya Admin atau K3 (Ketua Kompetensi Keahlian) yang dapat mengelola PKL")
 		return false, nil, false
@@ -159,27 +183,33 @@ func VerifyAdminOrK3(db *gorm.DB, c *gin.Context) (isAdmin bool, k3Codes []strin
 	return false, codes, true
 }
 
-// VerifyPklGroupGradeWriteAccess verifies that only the assigned PKL supervisor (or Admin) can save PKL grades for a group.
-func VerifyPklGroupGradeWriteAccess(db *gorm.DB, c *gin.Context, groupID string) (*models.PklGroup, bool) {
-	var group models.PklGroup
-	if err := db.Preload("Dudika").Preload("Pembimbing").First(&group, "id = ?", groupID).Error; err != nil {
-		NotFound(c, "Kelompok PKL tidak ditemukan")
-		return nil, false
-	}
-
+// VerifyPklGroupGradeWriteAccessLight verifies PKL group grade write ownership without preloading Dudika/Pembimbing.
+func VerifyPklGroupGradeWriteAccessLight(db *gorm.DB, c *gin.Context, groupID string) (*models.PklGroup, bool) {
 	userRole, _ := c.Get("user_role")
-	if userRole == string(models.RoleAdmin) {
-		return &group, true
+	isAdmin := userRole == string(models.RoleAdmin)
+
+	var userIDStr string
+	if !isAdmin {
+		userID, exists := c.Get("user_id")
+		var validStr bool
+		userIDStr, validStr = userID.(string)
+		if !exists || !validStr || userIDStr == "" {
+			Unauthorized(c, "Sesi tidak valid")
+			return nil, false
+		}
 	}
 
-	userID, exists := c.Get("user_id")
-	userIDStr, validStr := userID.(string)
-	if !exists || !validStr || userIDStr == "" {
-		Unauthorized(c, "Sesi tidak valid")
+	var group models.PklGroup
+	if err := db.First(&group, "id = ?", groupID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			NotFound(c, "Kelompok PKL tidak ditemukan")
+			return nil, false
+		}
+		InternalError(c, "Gagal memverifikasi kelompok PKL")
 		return nil, false
 	}
 
-	if group.PembimbingID != userIDStr {
+	if !isAdmin && group.PembimbingID != userIDStr {
 		Forbidden(c, "Akses ditolak: Anda bukan guru pembimbing PKL untuk kelompok ini")
 		return nil, false
 	}
@@ -187,43 +217,86 @@ func VerifyPklGroupGradeWriteAccess(db *gorm.DB, c *gin.Context, groupID string)
 	return &group, true
 }
 
-// VerifyPklGroupViewAccess allows Admin, the assigned Pembimbing, or K3 of that jurusan to inspect group grades.
-func VerifyPklGroupViewAccess(db *gorm.DB, c *gin.Context, groupID string) (*models.PklGroup, bool) {
-	var group models.PklGroup
-	if err := db.Preload("Dudika").Preload("Pembimbing").First(&group, "id = ?", groupID).Error; err != nil {
-		NotFound(c, "Kelompok PKL tidak ditemukan")
+// VerifyPklGroupGradeWriteAccess verifies that only the assigned PKL supervisor (or Admin) can save PKL grades for a group.
+func VerifyPklGroupGradeWriteAccess(db *gorm.DB, c *gin.Context, groupID string) (*models.PklGroup, bool) {
+	group, ok := VerifyPklGroupGradeWriteAccessLight(db, c, groupID)
+	if !ok {
 		return nil, false
 	}
+	var full models.PklGroup
+	if err := db.Preload("Dudika").
+		Preload("Pembimbing", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name, email, nip_nik, role") }).
+		First(&full, "id = ?", group.ID).Error; err == nil {
+		return &full, true
+	}
+	return group, true
+}
 
+// VerifyPklGroupViewAccessLight allows Admin, the assigned Pembimbing, or K3 of that jurusan to inspect a PKL group
+// without preloading Dudika or Pembimbing.
+func VerifyPklGroupViewAccessLight(db *gorm.DB, c *gin.Context, groupID string) (*models.PklGroup, bool) {
 	userRole, _ := c.Get("user_role")
-	if userRole == string(models.RoleAdmin) {
-		return &group, true
+	isAdmin := userRole == string(models.RoleAdmin)
+
+	var userIDStr string
+	if !isAdmin {
+		userID, exists := c.Get("user_id")
+		var validStr bool
+		userIDStr, validStr = userID.(string)
+		if !exists || !validStr || userIDStr == "" {
+			Unauthorized(c, "Sesi tidak valid")
+			return nil, false
+		}
 	}
 
-	userID, exists := c.Get("user_id")
-	userIDStr, validStr := userID.(string)
-	if !exists || !validStr || userIDStr == "" {
-		Unauthorized(c, "Sesi tidak valid")
+	var group models.PklGroup
+	if err := db.First(&group, "id = ?", groupID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			NotFound(c, "Kelompok PKL tidak ditemukan")
+			return nil, false
+		}
+		InternalError(c, "Gagal memverifikasi kelompok PKL")
 		return nil, false
 	}
 
-	if group.PembimbingID == userIDStr {
-		return &group, true
+	if !isAdmin && group.PembimbingID != userIDStr {
+		k3Codes := getUserK3JurusanCodesCtx(db, c, userIDStr)
+		if !HasJurusanCode(k3Codes, group.JurusanKode) {
+			Forbidden(c, "Akses ditolak: Anda tidak memiliki hak akses untuk melihat kelompok PKL ini")
+			return nil, false
+		}
 	}
 
-	k3Codes := GetUserK3JurusanCodes(db, userIDStr)
-	if HasJurusanCode(k3Codes, group.JurusanKode) {
-		return &group, true
+	return &group, true
+}
+
+// VerifyPklGroupViewAccess allows Admin, the assigned Pembimbing, or K3 of that jurusan to inspect group grades.
+// Ownership is checked on the lightweight row before preloading Dudika and Pembimbing.
+func VerifyPklGroupViewAccess(db *gorm.DB, c *gin.Context, groupID string) (*models.PklGroup, bool) {
+	group, ok := VerifyPklGroupViewAccessLight(db, c, groupID)
+	if !ok {
+		return nil, false
 	}
 
-	Forbidden(c, "Akses ditolak: Anda tidak memiliki hak akses untuk melihat kelompok PKL ini")
-	return nil, false
+	var full models.PklGroup
+	if err := db.Preload("Dudika").
+		Preload("Pembimbing", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name, email, nip_nik, role") }).
+		First(&full, "id = ?", group.ID).Error; err == nil {
+		return &full, true
+	}
+	return group, true
 }
 
 // VerifyPklStudentReportAccess allows Admin, Wali Kelas, K3 of student's jurusan, or student's PKL Pembimbing.
 func VerifyPklStudentReportAccess(db *gorm.DB, c *gin.Context, studentID string, semesterID string) bool {
+	ctxKey := "verified:pkl_student_report:" + studentID + ":" + semesterID
+	if isVerifiedInContext(c, ctxKey) {
+		return true
+	}
+
 	userRole, _ := c.Get("user_role")
 	if userRole == string(models.RoleAdmin) {
+		markVerifiedInContext(c, ctxKey)
 		return true
 	}
 
@@ -235,31 +308,54 @@ func VerifyPklStudentReportAccess(db *gorm.DB, c *gin.Context, studentID string,
 	}
 
 	var student models.Student
-	if err := db.Preload("Rombel").First(&student, "id = ?", studentID).Error; err != nil {
-		NotFound(c, "Peserta didik tidak ditemukan")
+	if err := db.Select("id, rombel_id").
+		Preload("Rombel", func(tx *gorm.DB) *gorm.DB { return tx.Select("id, name, wali_kelas_id") }).
+		First(&student, "id = ?", studentID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			NotFound(c, "Peserta didik tidak ditemukan")
+			return false
+		}
+		InternalError(c, "Gagal memverifikasi data peserta didik")
 		return false
 	}
 
 	if student.Rombel != nil {
 		if student.Rombel.WaliKelasID == userIDStr {
+			markVerifiedInContext(c, ctxKey)
 			return true
 		}
-		k3Codes := GetUserK3JurusanCodes(db, userIDStr)
+		k3Codes := getUserK3JurusanCodesCtx(db, c, userIDStr)
 		if RombelMatchesAnyJurusan(student.Rombel.Name, k3Codes) {
+			markVerifiedInContext(c, ctxKey)
 			return true
 		}
 	}
 
-	// Check if caller is the student's PKL supervisor
-	var count int64
-	q := db.Model(&models.PklGroupMember{}).
-		Joins("JOIN pkl_groups ON pkl_groups.id = pkl_group_members.pkl_group_id").
-		Where("pkl_group_members.student_id = ? AND pkl_groups.pembimbing_id = ?", studentID, userIDStr)
+	var isSupervisor bool
+	var err error
 	if semesterID != "" {
-		q = q.Where("pkl_group_members.semester_id = ?", semesterID)
+		err = db.Raw(`
+			SELECT EXISTS(
+				SELECT 1 FROM pkl_group_members m
+				JOIN pkl_groups g ON g.id = m.pkl_group_id
+				WHERE m.student_id = ? AND g.pembimbing_id = ? AND m.semester_id = ?
+			)
+		`, studentID, userIDStr, semesterID).Scan(&isSupervisor).Error
+	} else {
+		err = db.Raw(`
+			SELECT EXISTS(
+				SELECT 1 FROM pkl_group_members m
+				JOIN pkl_groups g ON g.id = m.pkl_group_id
+				WHERE m.student_id = ? AND g.pembimbing_id = ?
+			)
+		`, studentID, userIDStr).Scan(&isSupervisor).Error
 	}
-	q.Count(&count)
-	if count > 0 {
+	if err != nil {
+		InternalError(c, "Gagal memverifikasi hak akses pembimbing PKL")
+		return false
+	}
+	if isSupervisor {
+		markVerifiedInContext(c, ctxKey)
 		return true
 	}
 
@@ -269,8 +365,14 @@ func VerifyPklStudentReportAccess(db *gorm.DB, c *gin.Context, studentID string,
 
 // VerifyPklRombelReportAccess allows Admin, Wali Kelas of the rombel, or K3 matching the rombel's jurusan.
 func VerifyPklRombelReportAccess(db *gorm.DB, c *gin.Context, rombelID string) bool {
+	ctxKey := "verified:pkl_rombel_report:" + rombelID
+	if isVerifiedInContext(c, ctxKey) {
+		return true
+	}
+
 	userRole, _ := c.Get("user_role")
 	if userRole == string(models.RoleAdmin) {
+		markVerifiedInContext(c, ctxKey)
 		return true
 	}
 
@@ -282,17 +384,23 @@ func VerifyPklRombelReportAccess(db *gorm.DB, c *gin.Context, rombelID string) b
 	}
 
 	var rombel models.Rombel
-	if err := db.First(&rombel, "id = ?", rombelID).Error; err != nil {
-		NotFound(c, "Rombongan belajar tidak ditemukan")
+	if err := db.Select("id, name, wali_kelas_id").First(&rombel, "id = ?", rombelID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			NotFound(c, "Rombongan belajar tidak ditemukan")
+			return false
+		}
+		InternalError(c, "Gagal memverifikasi data rombongan belajar")
 		return false
 	}
 
 	if rombel.WaliKelasID == userIDStr {
+		markVerifiedInContext(c, ctxKey)
 		return true
 	}
 
-	k3Codes := GetUserK3JurusanCodes(db, userIDStr)
+	k3Codes := getUserK3JurusanCodesCtx(db, c, userIDStr)
 	if RombelMatchesAnyJurusan(rombel.Name, k3Codes) {
+		markVerifiedInContext(c, ctxKey)
 		return true
 	}
 

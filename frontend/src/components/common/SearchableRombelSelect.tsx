@@ -44,7 +44,7 @@ export const SearchableRombelSelect: React.FC<SearchableRombelSelectProps> = ({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listboxRef = useRef<HTMLDivElement>(null);
 
-  const dropdownStyle = useDropdownPosition(containerRef, isOpen);
+  const dropdownStyle = useDropdownPosition(containerRef, isOpen, { ignoreRef: listboxRef });
 
   // Close dropdown on outside click
   useClickOutside(

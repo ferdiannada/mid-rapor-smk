@@ -2,18 +2,35 @@ import { API_BASE } from '../api';
 
 export type ConnectionChangeCallback = (isOnline: boolean) => void;
 
+const CONNECTION_CHANNEL_NAME = 'rapor_connection_channel';
+const DEFAULT_HEARTBEAT_MS = 15000;
+
 class ConnectionManager {
   private isOnlineState: boolean = typeof navigator !== 'undefined' ? navigator.onLine : true;
   private listeners: Set<ConnectionChangeCallback> = new Set();
   private intervalId: number | null = null;
   private isChecking: boolean = false;
+  private lastPingAt: number = 0;
+  private channel: BroadcastChannel | null = null;
 
   constructor() {
     if (typeof window !== 'undefined') {
+      if (typeof BroadcastChannel !== 'undefined') {
+        this.channel = new BroadcastChannel(CONNECTION_CHANNEL_NAME);
+        this.channel.onmessage = (event) => {
+          if (event.data?.type === 'HEALTH_STATUS') {
+            const { isOnline, timestamp } = event.data as { isOnline: boolean; timestamp: number };
+            if (typeof timestamp === 'number' && timestamp > this.lastPingAt) {
+              this.lastPingAt = timestamp;
+            }
+            this.notifyStatus(Boolean(isOnline), false);
+          }
+        };
+      }
+
       window.addEventListener('online', () => this.handleNetworkEvent(true));
       window.addEventListener('offline', () => this.handleNetworkEvent(false));
 
-      // Jalankan active health check berkala
       this.startHeartbeat();
     }
   }
@@ -24,11 +41,14 @@ class ConnectionManager {
 
   public subscribe(callback: ConnectionChangeCallback): () => void {
     this.listeners.add(callback);
-    // Panggil langsung dengan state terkini
     callback(this.isOnlineState);
     return () => {
       this.listeners.delete(callback);
     };
+  }
+
+  private isOnLoginPage(): boolean {
+    return typeof window !== 'undefined' && window.location.pathname === '/login';
   }
 
   public async checkServerHealth(): Promise<boolean> {
@@ -37,7 +57,7 @@ class ConnectionManager {
 
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500); // 3.5s timeout
+      const timeoutId = setTimeout(() => controller.abort(), 3500);
 
       let response = await fetch(`${API_BASE}/ping`, {
         method: 'GET',
@@ -46,7 +66,6 @@ class ConnectionManager {
       });
       clearTimeout(timeoutId);
 
-      // Fallback ke health endpoint jika endpoint ping belum tersedia (404)
       if (response.status === 404) {
         const fallbackCtrl = new AbortController();
         const fallbackTimeout = setTimeout(() => fallbackCtrl.abort(), 3500);
@@ -61,13 +80,13 @@ class ConnectionManager {
         }
       }
 
-      // Respon 204 No Content atau 200 OK berarti server sehat
       const isHealthy = response.status === 204 || response.status === 200;
-      this.notifyStatus(isHealthy);
+      this.lastPingAt = Date.now();
+      this.notifyStatus(isHealthy, true);
       return isHealthy;
     } catch {
-      // Jaringan putus / timeout / server unreachable
-      this.notifyStatus(false);
+      this.lastPingAt = Date.now();
+      this.notifyStatus(false, true);
       return false;
     } finally {
       this.isChecking = false;
@@ -76,14 +95,24 @@ class ConnectionManager {
 
   private handleNetworkEvent(online: boolean) {
     if (!online) {
-      this.notifyStatus(false);
+      this.lastPingAt = Date.now();
+      this.notifyStatus(false, true);
+    } else if (!this.isOnLoginPage()) {
+      void this.checkServerHealth();
     } else {
-      // Jika browser mendeteksi Wi-Fi nyambung, lakukan verifikasi aktif ke server
-      this.checkServerHealth();
+      this.notifyStatus(true, false);
     }
   }
 
-  private notifyStatus(online: boolean) {
+  private notifyStatus(online: boolean, broadcast: boolean) {
+    if (broadcast && this.channel) {
+      this.channel.postMessage({
+        type: 'HEALTH_STATUS',
+        isOnline: online,
+        timestamp: this.lastPingAt || Date.now(),
+      });
+    }
+
     if (this.isOnlineState !== online) {
       this.isOnlineState = online;
       this.listeners.forEach((cb) => {
@@ -96,13 +125,17 @@ class ConnectionManager {
     }
   }
 
-  public startHeartbeat(intervalMs: number = 15000): void {
+  public startHeartbeat(intervalMs: number = DEFAULT_HEARTBEAT_MS): void {
     if (this.intervalId !== null) return;
     this.intervalId = window.setInterval(() => {
-      // Hanya lakukan ping jika tab aktif dan terlihat oleh pengguna
-      if (document.visibilityState === 'visible') {
-        this.checkServerHealth();
+      if (document.visibilityState !== 'visible' || this.isOnLoginPage()) {
+        return;
       }
+      // Skip ping if another open tab already verified server health recently
+      if (Date.now() - this.lastPingAt < intervalMs - 1500) {
+        return;
+      }
+      void this.checkServerHealth();
     }, intervalMs);
   }
 

@@ -164,4 +164,60 @@ func TestIdempotencyMiddleware_ReplayAndInFlightLock(t *testing.T) {
 			t.Fatalf("expected 200 on retry, got %d", w2.Code)
 		}
 	})
+
+	t.Run("Same key on different routes does not collide and preserves 201 status", func(t *testing.T) {
+		r := gin.New()
+		r.Use(func(c *gin.Context) {
+			c.Set("user_id", "user-scope-1")
+			c.Next()
+		})
+		r.Use(IdempotencyMiddleware())
+
+		r.POST("/route-a", func(c *gin.Context) {
+			c.JSON(http.StatusCreated, gin.H{"route": "a"})
+		})
+		r.POST("/route-b", func(c *gin.Context) {
+			c.JSON(http.StatusAccepted, gin.H{"route": "b"})
+		})
+
+		reqA := httptest.NewRequest(http.MethodPost, "/route-a", nil)
+		reqA.Header.Set("Idempotency-Key", "shared-key-1")
+		wA := httptest.NewRecorder()
+		r.ServeHTTP(wA, reqA)
+		if wA.Code != http.StatusCreated {
+			t.Fatalf("expected 201 on /route-a, got %d", wA.Code)
+		}
+
+		reqB := httptest.NewRequest(http.MethodPost, "/route-b", nil)
+		reqB.Header.Set("Idempotency-Key", "shared-key-1")
+		wB := httptest.NewRecorder()
+		r.ServeHTTP(wB, reqB)
+		if wB.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 on /route-b, got %d", wB.Code)
+		}
+		if wB.Header().Get("X-Idempotent-Replay") != "" {
+			t.Fatalf("did not expect replay across different routes")
+		}
+
+		// Replay /route-a should preserve 201 Created
+		reqAReplay := httptest.NewRequest(http.MethodPost, "/route-a", nil)
+		reqAReplay.Header.Set("Idempotency-Key", "shared-key-1")
+		wAReplay := httptest.NewRecorder()
+		r.ServeHTTP(wAReplay, reqAReplay)
+		if wAReplay.Code != http.StatusCreated || wAReplay.Header().Get("X-Idempotent-Replay") != "true" {
+			t.Fatalf("expected replayed 201 on /route-a, got status=%d replay=%q", wAReplay.Code, wAReplay.Header().Get("X-Idempotent-Replay"))
+		}
+	})
+
+	t.Run("Decode cached Redis payload preserves status and handles legacy format", func(t *testing.T) {
+		status, body := decodeCachedRedisResponse(`{"status":201,"body":"{\"ok\":true}"}`)
+		if status != http.StatusCreated || string(body) != `{"ok":true}` {
+			t.Fatalf("unexpected decoded structured payload: status=%d body=%s", status, string(body))
+		}
+
+		legacyStatus, legacyBody := decodeCachedRedisResponse(`{"status":"success"}`)
+		if legacyStatus != http.StatusOK || string(legacyBody) != `{"status":"success"}` {
+			t.Fatalf("unexpected decoded legacy payload: status=%d body=%s", legacyStatus, string(legacyBody))
+		}
+	})
 }

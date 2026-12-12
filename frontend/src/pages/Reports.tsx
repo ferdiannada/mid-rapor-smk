@@ -15,6 +15,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { masterService } from '../services/master.service';
 import { reportService } from '../services/report.service';
+import { isAbortError } from '../services/api';
 import {
   Rombel,
   Student,
@@ -98,9 +99,11 @@ export const Reports: React.FC = () => {
 
   // 1. Load Rombels on mount
   useEffect(() => {
+    const controller = new AbortController();
     const fetchRombels = async () => {
       try {
-        const res = await masterService.getRombels();
+        const res = await masterService.getRombels(controller.signal);
+        if (controller.signal.aborted) return;
         const list = (res.rombels || []).filter(
           (r: Rombel) => (r.student_count || 0) > 0
         );
@@ -109,25 +112,28 @@ export const Reports: React.FC = () => {
         if (isWaliKelas && user?.wali_kelas_rombel?.id) {
           setSelectedRombelId(user.wali_kelas_rombel.id);
         } else if (list.length > 0) {
-          setSelectedRombelId(list[0].id);
+          setSelectedRombelId((prev) => (prev && list.some((r) => r.id === prev) ? prev : list[0].id));
         }
       } catch (err: any) {
-        setError(err.message || 'Gagal memuat rombongan belajar');
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          setError(err.message || 'Gagal memuat rombongan belajar');
+        }
       }
     };
 
     fetchRombels();
-  }, [isAdmin, isWaliKelas, user]);
+    return () => controller.abort();
+  }, [isAdmin, isWaliKelas, user?.id, user?.wali_kelas_rombel?.id]);
 
   // 2. Load Students when Rombel changes
   useEffect(() => {
     if (!selectedRombelId) return;
-    let cancelled = false;
+    const controller = new AbortController();
 
     const fetchStudents = async () => {
       try {
-        const res = await masterService.getRombelStudents(selectedRombelId);
-        if (cancelled) return;
+        const res = await masterService.getRombelStudents(selectedRombelId, false, controller.signal);
+        if (controller.signal.aborted) return;
         const stList = res.students || [];
         setStudents(stList);
 
@@ -138,13 +144,15 @@ export const Reports: React.FC = () => {
           setReportData(null);
         }
       } catch (err: any) {
-        if (!cancelled) setError(err.message || 'Gagal memuat siswa rombel');
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          setError(err.message || 'Gagal memuat siswa rombel');
+        }
       }
     };
 
     fetchStudents();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedRombelId]);
 
@@ -154,40 +162,48 @@ export const Reports: React.FC = () => {
       setReportData(null);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
 
     const fetchReport = async () => {
       try {
         setLoadingReport(true);
         setError(null);
-        const res = await reportService.getStudentReportPreview(selectedStudentId);
-        if (!cancelled) setReportData(res.report);
+        const res = await reportService.getStudentReportPreview(selectedStudentId, undefined, controller.signal);
+        if (!controller.signal.aborted) setReportData(res.report);
       } catch (err: any) {
-        if (!cancelled) setError(err.message || 'Gagal memuat preview rapor');
+        if (!isAbortError(err) && !controller.signal.aborted) {
+          setError(err.message || 'Gagal memuat preview rapor');
+        }
       } finally {
-        if (!cancelled) setLoadingReport(false);
+        if (!controller.signal.aborted) setLoadingReport(false);
       }
     };
 
     fetchReport();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedStudentId]);
 
-  // 4. Load Grade Progress for monitoring
-  const fetchProgress = async () => {
-    try {
-      const res = await reportService.getGradeProgress();
-      setProgressList(res.progress || []);
-    } catch (err) {
-      console.error('Failed to load grade progress', err);
-    }
-  };
-
+  // 4. Load Grade Progress for monitoring (once on mount)
   useEffect(() => {
+    const controller = new AbortController();
+    const fetchProgress = async () => {
+      try {
+        const res = await reportService.getGradeProgress(undefined, controller.signal);
+        if (!controller.signal.aborted) {
+          setProgressList(res.progress || []);
+        }
+      } catch (err) {
+        if (!isAbortError(err)) {
+          console.error('Failed to load grade progress', err);
+        }
+      }
+    };
+
     fetchProgress();
-  }, [selectedRombelId]);
+    return () => controller.abort();
+  }, []);
 
   // Handle single PDF download
   const handleDownloadPDF = async () => {

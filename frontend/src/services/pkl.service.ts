@@ -1,4 +1,4 @@
-import { api, API_BASE } from './api';
+import { api } from './api';
 import {
   K3Assignment,
   PklDudika,
@@ -79,31 +79,37 @@ export const pklService = {
   },
 
   // PKL Groups
-  async listGroups(params?: { jurusan_kode?: string; pembimbing_id?: string; semester_id?: string }): Promise<{ groups: PklGroup[] }> {
+  async listGroups(
+    params?: { jurusan_kode?: string; pembimbing_id?: string; semester_id?: string },
+    signal?: AbortSignal
+  ): Promise<{ groups: PklGroup[] }> {
     const qs = new URLSearchParams();
     if (params?.jurusan_kode) qs.set('jurusan_kode', params.jurusan_kode);
     if (params?.pembimbing_id) qs.set('pembimbing_id', params.pembimbing_id);
     if (params?.semester_id) qs.set('semester_id', params.semester_id);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return api.get(`/pkl/groups${suffix}`);
+    return api.get(`/pkl/groups${suffix}`, { signal });
   },
 
-  async getMyGroups(semesterId?: string): Promise<{ groups: PklGroup[] }> {
+  async getMyGroups(semesterId?: string, signal?: AbortSignal): Promise<{ groups: PklGroup[] }> {
     const query = semesterId ? `?semester_id=${encodeURIComponent(semesterId)}` : '';
-    return api.get(`/pkl/groups/my${query}`);
+    return api.get(`/pkl/groups/my${query}`, { signal });
   },
 
-  async getAvailableStudents(params?: {
-    jurusan_kode?: string;
-    exclude_group_id?: string;
-    all_tingkat?: boolean;
-  }): Promise<{ students: AvailablePklStudent[] }> {
+  async getAvailableStudents(
+    params?: {
+      jurusan_kode?: string;
+      exclude_group_id?: string;
+      all_tingkat?: boolean;
+    },
+    signal?: AbortSignal
+  ): Promise<{ students: AvailablePklStudent[] }> {
     const qs = new URLSearchParams();
     if (params?.jurusan_kode) qs.set('jurusan_kode', params.jurusan_kode);
     if (params?.exclude_group_id) qs.set('exclude_group_id', params.exclude_group_id);
     if (params?.all_tingkat) qs.set('all_tingkat', 'true');
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return api.get(`/pkl/available-students${suffix}`);
+    return api.get(`/pkl/available-students${suffix}`, { signal });
   },
 
   async createGroup(payload: SavePklGroupPayload): Promise<{ message: string; group: PklGroup }> {
@@ -119,8 +125,11 @@ export const pklService = {
   },
 
   // TP PKL
-  async listLearningObjectives(jurusanKode: string): Promise<{ learning_objectives: PklLearningObjective[] }> {
-    return api.get(`/pkl/learning-objectives?jurusan_kode=${encodeURIComponent(jurusanKode)}`);
+  async listLearningObjectives(
+    jurusanKode: string,
+    signal?: AbortSignal
+  ): Promise<{ learning_objectives: PklLearningObjective[] }> {
+    return api.get(`/pkl/learning-objectives?jurusan_kode=${encodeURIComponent(jurusanKode)}`, { signal });
   },
 
   async createLearningObjective(payload: Omit<PklLearningObjective, 'id'>): Promise<{ message: string; learning_objective: PklLearningObjective }> {
@@ -139,12 +148,12 @@ export const pklService = {
   },
 
   // PKL Grades
-  async getGroupGrades(groupId: string): Promise<{
+  async getGroupGrades(groupId: string, signal?: AbortSignal): Promise<{
     group: PklGroup;
     learning_objectives: PklLearningObjective[];
     students: PklStudentGradeRow[];
   }> {
-    return api.get(`/pkl/groups/${groupId}/grades`);
+    return api.get(`/pkl/groups/${groupId}/grades`, { signal });
   },
 
   async saveGroupGrades(groupId: string, payload: SavePklGradesPayload): Promise<{ message: string; saved_count: number }> {
@@ -163,90 +172,59 @@ export const pklService = {
   },
 
   // Monitoring & Certificate Export
-  async getMonitoring(jurusanKode?: string): Promise<PklMonitoringResponse> {
+  async getMonitoring(jurusanKode?: string, signal?: AbortSignal): Promise<PklMonitoringResponse> {
     const query = jurusanKode ? `?jurusan_kode=${encodeURIComponent(jurusanKode)}` : '';
-    return api.get(`/pkl/monitoring${query}`);
+    return api.get(`/pkl/monitoring${query}`, { signal });
   },
 
   async downloadCertificateCSV(jurusanKode?: string): Promise<void> {
     const query = jurusanKode ? `?jurusan_kode=${encodeURIComponent(jurusanKode)}` : '';
-    const token = localStorage.getItem('rapor_token');
-    const response = await fetch(`${API_BASE}/pkl/export-certificate-data${query}`, {
-      headers: {
-        Authorization: token ? `Bearer ${token}` : '',
-      },
-    });
-    if (!response.ok) {
-      throw new Error('Gagal mengunduh file CSV data sertifikat PKL');
-    }
-    const blob = await response.blob();
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Data_Sertifikat_PKL_${jurusanKode || 'Semua_Jurusan'}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    window.URL.revokeObjectURL(url);
-    document.body.removeChild(a);
+    await api.downloadBlob(
+      `/pkl/export-certificate-data${query}`,
+      `Data_Sertifikat_PKL_${jurusanKode || 'Semua_Jurusan'}.csv`,
+      'Gagal mengunduh file CSV data sertifikat PKL'
+    );
   },
 
   // Separate PKL Reports
-  async getReportRombels(semesterId?: string): Promise<{ rombels: Rombel[] }> {
+  async getReportRombels(semesterId?: string, signal?: AbortSignal): Promise<{ rombels: Rombel[] }> {
     const query = semesterId ? `?semester_id=${encodeURIComponent(semesterId)}` : '';
-    return api.get(`/pkl/reports/rombels${query}`);
+    return api.get(`/pkl/reports/rombels${query}`, { signal });
   },
 
-  async getReportRombelStudents(rombelId: string, semesterId?: string): Promise<{ students: Student[] }> {
+  async getReportRombelStudents(
+    rombelId: string,
+    semesterId?: string,
+    signal?: AbortSignal
+  ): Promise<{ students: Student[] }> {
     const query = semesterId ? `?semester_id=${encodeURIComponent(semesterId)}` : '';
-    return api.get(`/pkl/reports/rombel/${rombelId}/students${query}`);
+    return api.get(`/pkl/reports/rombel/${rombelId}/students${query}`, { signal });
   },
 
-  async getStudentReportPreview(studentId: string, semesterId?: string): Promise<{ report: PklStudentReportData }> {
+  async getStudentReportPreview(
+    studentId: string,
+    semesterId?: string,
+    signal?: AbortSignal
+  ): Promise<{ report: PklStudentReportData }> {
     const query = semesterId ? `?semester_id=${encodeURIComponent(semesterId)}` : '';
-    return api.get(`/pkl/reports/${studentId}/preview${query}`);
+    return api.get(`/pkl/reports/${studentId}/preview${query}`, { signal });
   },
 
   async downloadStudentPDF(studentId: string, studentName: string, nisn: string, semesterId?: string): Promise<void> {
     const query = semesterId ? `?semester_id=${encodeURIComponent(semesterId)}` : '';
-    const token = localStorage.getItem('rapor_token');
-    const response = await fetch(`${API_BASE}/pkl/reports/${studentId}/pdf${query}`, {
-      headers: {
-        Authorization: token ? `Bearer ${token}` : '',
-      },
-    });
-    if (!response.ok) {
-      throw new Error('Gagal mengunduh file PDF Rapor PKL');
-    }
-    const blob = await response.blob();
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Rapor_PKL_${nisn || 'Siswa'}_${studentName.replace(/\s+/g, '_')}.pdf`;
-    document.body.appendChild(a);
-    a.click();
-    window.URL.revokeObjectURL(url);
-    document.body.removeChild(a);
+    await api.downloadBlob(
+      `/pkl/reports/${studentId}/pdf${query}`,
+      `Rapor_PKL_${nisn || 'Siswa'}_${studentName.replace(/\s+/g, '_')}.pdf`,
+      'Gagal mengunduh file PDF Rapor PKL'
+    );
   },
 
   async downloadRombelZip(rombelId: string, rombelName: string, semesterId?: string): Promise<void> {
     const query = semesterId ? `?semester_id=${encodeURIComponent(semesterId)}` : '';
-    const token = localStorage.getItem('rapor_token');
-    const response = await fetch(`${API_BASE}/pkl/reports/rombel/${rombelId}/zip${query}`, {
-      headers: {
-        Authorization: token ? `Bearer ${token}` : '',
-      },
-    });
-    if (!response.ok) {
-      throw new Error('Gagal mengunduh arsip ZIP Rapor PKL');
-    }
-    const blob = await response.blob();
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Rapor_PKL_${rombelName.replace(/\s+/g, '_')}.zip`;
-    document.body.appendChild(a);
-    a.click();
-    window.URL.revokeObjectURL(url);
-    document.body.removeChild(a);
+    await api.downloadBlob(
+      `/pkl/reports/rombel/${rombelId}/zip${query}`,
+      `Rapor_PKL_${rombelName.replace(/\s+/g, '_')}.zip`,
+      'Gagal mengunduh arsip ZIP Rapor PKL'
+    );
   },
 };
